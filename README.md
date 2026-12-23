@@ -53,7 +53,7 @@ standard input.
 ## As a library
 
 ```sh
-blood pkg add github:husseymarcos/bloodpress@v0.1.0
+blood pkg add github:husseymarcos/bloodpress@v0.1.0 --caps .Scheduler
 ```
 
 ```blood
@@ -64,7 +64,8 @@ let pdf = bloodpress.render(table, bloodpress.Options {
 })?
 ```
 
-`render` draws pages in parallel, so it needs `std.tasks.Tasks`; provide `std.tasks.PoolTasks`.
+`render` draws pages in parallel, which is what the `.Scheduler` permission is for. Call it inside
+`provide { std.tasks.PoolTasks }`.
 
 ## Speed
 

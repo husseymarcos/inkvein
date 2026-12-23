@@ -1,0 +1,164 @@
+namespace bloodpress
+
+@derive(Copy, Eq, Show)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8 }
+
+const RED: Color = Color { r: 197u8, g: 32u8, b: 58u8 }
+const GREEN: Color = Color { r: 0u8, g: 123u8, b: 89u8 }
+const BLUE: Color = Color { r: 0u8, g: 98u8, b: 239u8 }
+const AMBER: Color = Color { r: 167u8, g: 94u8, b: 8u8 }
+const PURPLE: Color = Color { r: 81u8, g: 70u8, b: 164u8 }
+const TEAL: Color = Color { r: 14u8, g: 116u8, b: 144u8 }
+const PINK: Color = Color { r: 190u8, g: 24u8, b: 93u8 }
+const GRAY: Color = Color { r: 93u8, g: 108u8, b: 132u8 }
+const NAVY: Color = Color { r: 16u8, g: 36u8, b: 78u8 }
+const INK: Color = Color { r: 33u8, g: 43u8, b: 64u8 }
+const WHITE: Color = Color { r: 255u8, g: 255u8, b: 255u8 }
+
+/// A name (`red`, `green`, `blue`, `amber`, `purple`, `teal`, `pink`, `gray`,
+/// `navy`) or a hex color (`#c5203a`, `#fff`; the `#` is optional).
+pub fn Color.parse(text: str) -> Option<Color> {
+    if text == "red" { return .Some(RED) }
+    if text == "green" { return .Some(GREEN) }
+    if text == "blue" { return .Some(BLUE) }
+    if text == "amber" { return .Some(AMBER) }
+    if text == "purple" { return .Some(PURPLE) }
+    if text == "teal" { return .Some(TEAL) }
+    if text == "pink" { return .Some(PINK) }
+    if text == "gray" { return .Some(GRAY) }
+    if text == "navy" { return .Some(NAVY) }
+    let digits: Vec<u8> = []
+    let bytes = std.bytes.of_str(text)
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c == '#' && i == 0 { continue }
+        if c >= '0' && c <= '9' { digits.push(c - 48u8) }
+        else if c >= 'a' && c <= 'f' { digits.push(c - 87u8) }
+        else if c >= 'A' && c <= 'F' { digits.push(c - 55u8) }
+        else { return .None }
+    }
+    if digits.len() == 3 {
+        return .Some(Color { r: digits[0] * 17u8, g: digits[1] * 17u8, b: digits[2] * 17u8 })
+    }
+    if digits.len() != 6 { return .None }
+    .Some(Color { r: digits[0] * 16u8 + digits[1], g: digits[2] * 16u8 + digits[3], b: digits[4] * 16u8 + digits[5] })
+}
+
+/// Perceived brightness, 0 to 255.
+fn Color.luma(c: Color) -> u32 {
+    (c.r.to_u32() * 299 + c.g.to_u32() * 587 + c.b.to_u32() * 114) / 1000
+}
+
+/// `percent` of the color over white.
+fn Color.tint(c: Color, percent: u32) -> Color {
+    Color { r: tint_part(c.r, percent), g: tint_part(c.g, percent), b: tint_part(c.b, percent) }
+}
+
+fn tint_part(v: u8, percent: u32) -> u8 { ((v.to_u32() * percent + 255 * (100 - percent)) / 100).to_u8() }
+
+/// The color, darkened until text in it reads well on white or on its own tint.
+fn Color.readable(c: Color) -> Color {
+    let out = c
+    while out.luma() > 106 {
+        out = Color { r: (out.r.to_u32() * 9 / 10).to_u8(), g: (out.g.to_u32() * 9 / 10).to_u8(), b: (out.b.to_u32() * 9 / 10).to_u8() }
+    }
+    out
+}
+
+/// Text color for the header row, on top of `c`.
+fn Color.on(c: Color) -> Color { if c.luma() > 128 { INK } else { WHITE } }
+
+/// Shows a column's values as colored pills.
+pub struct Badges {
+    /// The column, by the name in its header.
+    pub column: str
+    /// Colors for some values. The others get one each, in order.
+    pub colors: Vec<(str, Color)> = []
+}
+
+pub enum Error {
+    /// `Options` names a column the file doesn't have.
+    NoColumn { name: str }
+    /// The logo is not an image Bloodpress can read.
+    BadLogo
+}
+
+/// How a column's body cells are drawn.
+enum Look {
+    Plain
+    /// Green above zero, red below.
+    Signed
+    Badge { names: Vec<Vec<u8>>, colors: Vec<Color> }
+}
+
+/// Values past this many share one color, so a column of unique values stays fast.
+const MAX_BADGE_COLORS: u64 = 64
+
+fn win(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let _ = push_win_ansi(mut out, std.bytes.of_str(text), true)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+fn find_column(t: Table, name: str) -> u64 fails { Error } {
+    let want = win(name)
+    if t.starts.len() > 1 {
+        for c in 0u64..t.starts[1] {
+            let cell = t.cell(0, c)
+            if same(t.text.view_of()[cell.a..cell.b], want) { return c }
+        }
+    }
+    fail Error.NoColumn { name: name.clone() }
+}
+
+fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
+    let out: Vec<Look> = []
+    for _ in 0u64..t.cols { out.push(.Plain) }
+    for name in opts.signed {
+        let c = find_column(t, name)?
+        out[c] = Look.Signed
+    }
+    let palette = [BLUE, PURPLE, TEAL, AMBER, PINK, GREEN, GRAY]
+    for b in opts.badges {
+        let c = find_column(t, b.column)?
+        let names: Vec<Vec<u8>> = []
+        let colors: Vec<Color> = []
+        for pair in b.colors {
+            names.push(win(pair.0))
+            colors.push(pair.1.readable())
+        }
+        let next = 0u64
+        for r in 1u64..t.starts.len() - 1 {
+            if names.len() >= MAX_BADGE_COLORS { break }
+            let cell = t.cell(r, c)
+            if cell.a == cell.b { continue }
+            let text = t.text.view_of()[cell.a..cell.b]
+            let known = false
+            for n in names { if same(n, text) { known = true; break } }
+            if known { continue }
+            names.push(text.to_vec())
+            colors.push(palette[next % palette.len()])
+            next = next + 1
+        }
+        out[c] = Look.Badge { names: move names, colors: move colors }
+    }
+    out
+}
+
+/// Red for a figure below zero, green above it, nothing for zero or text.
+fn sign_color(t: [u8]) -> Option<Color> {
+    if !is_figure(t) { return .None }
+    let below = false
+    let zero = true
+    for c in t {
+        if c == '-' { below = true }
+        if c >= '1' && c <= '9' { zero = false }
+    }
+    if zero { .None } else if below { .Some(RED) } else { .Some(GREEN) }
+}

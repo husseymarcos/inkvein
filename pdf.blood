@@ -2,19 +2,17 @@ namespace bloodpress
 
 /// Renders the table as a finished PDF. Pages are drawn and compressed in
 /// parallel; the bytes are the same whatever the number of threads.
-pub fn render(t: Table, opts: Options) -> Vec<u8> needs { std.tasks.Tasks } {
-    let l = plan(t, opts)
-    let title = std.bytes.Bytes.new()
-    let _ = push_win_ansi(mut title, std.bytes.of_str(opts.title), true)
+pub fn render(t: Table, opts: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let l = plan(t, opts)?
     let numbers = [k for k in 0u64..l.pages.len()]
     let streams = std.tasks.par_map_dynamic(numbers, 4) { k =>
-        std.compress.deflate.deflate_zlib(draw_page(t, l, title.view_of(), k).view_of())
+        std.compress.deflate.deflate_zlib(draw_page(t, l, opts.accent, k).view_of())
     }
     assemble(streams, l, opts.title)
 }
 
 /// How many pages `render` will produce.
-pub fn page_count(t: Table, opts: Options) -> u64 { plan(t, opts).pages.len() }
+pub fn page_count(t: Table, opts: Options) -> u64 fails { Error } { plan(t, opts)?.pages.len() }
 
 fn num(mut o: std.bytes.Bytes, n: i64) {
     let v = n
@@ -40,6 +38,35 @@ fn rect(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, h: i64) {
     o.push_str("re f\n")
 }
 
+fn fill(mut o: std.bytes.Bytes, c: Color) {
+    num(mut o, c.r.to_i64() * 100 / 255)
+    num(mut o, c.g.to_i64() * 100 / 255)
+    num(mut o, c.b.to_i64() * 100 / 255)
+    o.push_str("rg\n")
+}
+
+/// A rectangle with half-circle ends.
+fn pill(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, h: i64) {
+    let r = h / 2
+    let k = r * 5523 / 10000
+    let a = x + r
+    let b = x + w - r
+    for v in [a, y] { num(mut o, v) }
+    o.push_str("m ")
+    for v in [b, y] { num(mut o, v) }
+    o.push_str("l ")
+    for v in [b + k, y, x + w, y + r - k, x + w, y + r] { num(mut o, v) }
+    o.push_str("c ")
+    for v in [x + w, y + r + k, b + k, y + h, b, y + h] { num(mut o, v) }
+    o.push_str("c ")
+    for v in [a, y + h] { num(mut o, v) }
+    o.push_str("l ")
+    for v in [a - k, y + h, x, y + r + k, x, y + r] { num(mut o, v) }
+    o.push_str("c ")
+    for v in [x, y + r - k, a - k, y, a, y] { num(mut o, v) }
+    o.push_str("c f\n")
+}
+
 /// Shows `t` at an absolute position, inside a text block.
 fn show(mut o: std.bytes.Bytes, t: [u8], x: i64, y: i64) {
     o.push_str("1 0 0 1 ")
@@ -53,21 +80,37 @@ fn show(mut o: std.bytes.Bytes, t: [u8], x: i64, y: i64) {
     o.push_str(") Tj\n")
 }
 
-fn draw_page(t: Table, l: Layout, title: [u8], k: u64) -> std.bytes.Bytes {
+fn draw_page(t: Table, l: Layout, accent: Color, k: u64) -> std.bytes.Bytes {
     let o = std.bytes.Bytes.with_capacity(16384)
     let page = l.pages[k]
     let table_w = l.width - 2 * MARGIN
     let top = l.height - MARGIN
-    if k == 0 && title.len() > 0 {
-        o.push_str("BT 0.06 0.14 0.31 rg /B 16 Tf ")
-        show(mut o, title, MARGIN, top - 1400)
+    if k == 0 && l.head > 0 {
+        let block = l.head - HEAD_GAP
+        if l.logo is .Some(_) {
+            o.push_str("q ")
+            num(mut o, l.logo_w)
+            o.push_str("0 0 ")
+            num(mut o, l.logo_h)
+            num(mut o, l.width - MARGIN - l.logo_w)
+            num(mut o, top - (block + l.logo_h) / 2)
+            o.push_str("cm /L Do Q\n")
+        }
+        o.push_str("BT ")
+        fill(mut o, accent.readable())
+        o.push_str("/B 16 Tf ")
+        let y = top - (block - l.title.len().to_i64() * TITLE_LINE) / 2 - TITLE_SIZE
+        for line in l.title {
+            show(mut o, line, MARGIN, y)
+            y = y - TITLE_LINE
+        }
         o.push_str("ET\n")
-        top = top - TITLE_SPACE
+        top = top - l.head
     }
     let head = row_height(l.header_lines)
-    o.push_str("0.06 0.14 0.31 rg ")
+    fill(mut o, accent)
     rect(mut o, MARGIN, top - head, table_w, head)
-    o.push_str("0.94 0.96 0.98 rg\n")
+    fill(mut o, accent.tint(6))
     let y = top - head
     for s in l.slices.view_of()[page.a..page.b] {
         let h = row_height(s.to - s.from)
@@ -75,10 +118,19 @@ fn draw_page(t: Table, l: Layout, title: [u8], k: u64) -> std.bytes.Bytes {
         y = y - h
     }
 
+    y = top - head
+    for s in l.slices.view_of()[page.a..page.b] {
+        if s.from == 0 { draw_pills(mut o, t, l, s.row, y) }
+        y = y - row_height(s.to - s.from)
+    }
+
     let spans: Vec<Span> = []
-    o.push_str("BT 1 g /B 8.5 Tf ")
+    o.push_str("BT ")
+    fill(mut o, accent.on())
+    o.push_str("/B 8.5 Tf ")
     draw_row(mut o, t, l, Slice { row: 0, from: 0, to: l.header_lines }, top, HELVETICA_BOLD, mut spans)
-    o.push_str("0.13 0.17 0.25 rg /R 8.5 Tf ")
+    fill(mut o, INK)
+    o.push_str("/R 8.5 Tf ")
     y = top - head
     for s in l.slices.view_of()[page.a..page.b] {
         draw_row(mut o, t, l, s, y, HELVETICA, mut spans)
@@ -94,6 +146,17 @@ fn draw_page(t: Table, l: Layout, title: [u8], k: u64) -> std.bytes.Bytes {
     o
 }
 
+fn draw_pills(mut o: std.bytes.Bytes, t: Table, l: Layout, row: u64, top: i64) {
+    for c in 0u64..t.starts[row + 1] - t.starts[row] {
+        if !(l.looks[c] is .Badge { .. }) { continue }
+        let cell = t.cell(row, c)
+        if l.badge(c, t.text.view_of()[cell.a..cell.b]) is .Some(b) {
+            fill(mut o, b.0.tint(13))
+            pill(mut o, l.x[c] + PAD_X, top - PAD_Y - SIZE - (BADGE_H - BADGE_SIZE * 7 / 10) / 2, b.1, BADGE_H)
+        }
+    }
+}
+
 fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, font: [i64], mut spans: Vec<Span>) {
     if t.starts.len() < 2 { return }
     let text = t.text.view_of()
@@ -101,6 +164,27 @@ fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, fon
         let cell = t.cell(s.row, c)
         if cell.a == cell.b { continue }
         let bytes = text[cell.a..cell.b]
+        if s.row > 0 {
+            if l.badge(c, bytes) is .Some(b) {
+                if s.from == 0 {
+                    fill(mut o, b.0)
+                    o.push_str("/B 7.5 Tf ")
+                    show(mut o, bytes, l.x[c] + PAD_X + BADGE_PAD, top - PAD_Y - SIZE)
+                    fill(mut o, INK)
+                    o.push_str("/R 8.5 Tf ")
+                }
+                continue
+            }
+            if l.looks[c] is .Signed && cell.width <= l.room(c) {
+                if sign_color(bytes) is .Some(color) {
+                    if s.from > 0 { continue }
+                    fill(mut o, color)
+                    place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE)
+                    fill(mut o, INK)
+                    continue
+                }
+            }
+        }
         if cell.width <= l.room(c) {
             if s.from == 0 { place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE) }
             continue
@@ -141,7 +225,13 @@ fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
     o.push_str("<</Type/Pages/MediaBox[0 0 ")
     num(mut o, l.width)
     num(mut o, l.height)
-    o.push_str("]/Resources<</Font<</R 3 0 R/B 4 0 R>>>>/Count ")
+    o.push_str("]/Resources<</Font<</R 3 0 R/B 4 0 R>>")
+    if l.logo is .Some(_) {
+        o.push_str("/XObject<</L ")
+        o.push_u64(6 + 2 * streams.len())
+        o.push_str(" 0 R>>")
+    }
+    o.push_str(">>/Count ")
     o.push_u64(streams.len())
     o.push_str("/Kids[")
     for k in 0u64..streams.len() {
@@ -173,6 +263,7 @@ fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
         o.push_bytes(s.view_of())
         o.push_str("\nendstream\nendobj\n")
     }
+    if l.logo is .Some(pic) { push_logo(mut o, mut at, pic) }
     let xref = o.len()
     o.push_str("xref\n0 ")
     o.push_u64(at.len() + 1)
@@ -190,6 +281,39 @@ fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
     o.push_u64(xref)
     o.push_str("\n%%EOF\n")
     std.bytes.Bytes.into_vec(move o)
+}
+
+fn push_logo(mut o: std.bytes.Bytes, mut at: Vec<u64>, pic: Logo) {
+    begin(mut o, mut at)
+    push_image(mut o, pic.w, pic.h, pic.gray, pic.jpeg)
+    if pic.mask.len() > 0 {
+        o.push_str("/SMask ")
+        o.push_u64(at.len() + 1)
+        o.push_str(" 0 R")
+    }
+    push_stream(mut o, pic.data)
+    if pic.mask.len() > 0 {
+        begin(mut o, mut at)
+        push_image(mut o, pic.w, pic.h, true, false)
+        push_stream(mut o, pic.mask)
+    }
+}
+
+fn push_image(mut o: std.bytes.Bytes, w: u32, h: u32, gray: bool, jpeg: bool) {
+    o.push_str("<</Type/XObject/Subtype/Image/BitsPerComponent 8/Width ")
+    o.push_u64(w.to_u64())
+    o.push_str("/Height ")
+    o.push_u64(h.to_u64())
+    o.push_str(if gray { "/ColorSpace/DeviceGray" } else { "/ColorSpace/DeviceRGB" })
+    o.push_str(if jpeg { "/Filter/DCTDecode" } else { "/Filter/FlateDecode" })
+}
+
+fn push_stream(mut o: std.bytes.Bytes, data: [u8]) {
+    o.push_str("/Length ")
+    o.push_u64(data.len())
+    o.push_str(">>stream\n")
+    o.push_bytes(data)
+    o.push_str("\nendstream\nendobj\n")
 }
 
 fn push_utf16_hex(mut o: std.bytes.Bytes, t: [u8]) {

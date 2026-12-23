@@ -6,7 +6,15 @@ const PAD_X: i64 = 500
 const PAD_Y: i64 = 400
 const SIZE: i64 = 850
 const LINE: i64 = 1100
-const TITLE_SPACE: i64 = 3000
+const TITLE_SIZE: i64 = 1600
+const TITLE_LINE: i64 = 2000
+const HEAD_GAP: i64 = 1400
+const MAX_TITLE_LINES: u64 = 5
+const LOGO_W: i64 = 14000
+const LOGO_H: i64 = 4200
+const BADGE_SIZE: i64 = 750
+const BADGE_PAD: i64 = 550
+const BADGE_H: i64 = 1240
 const FOOTER: i64 = 1800
 const MAX_HEADER_LINES: u64 = 6
 
@@ -14,6 +22,15 @@ pub struct Options {
     /// Printed on the first page and shown as the document's name.
     pub title: str = ""
     pub landscape: bool = false
+    /// The header row and title; row stripes are a light tint of it.
+    pub accent: Color = NAVY
+    /// A PNG, JPEG, WebP, GIF or BMP file, printed at the top right of the
+    /// first page. Empty for none.
+    pub logo: Vec<u8> = []
+    /// Columns shown as colored pills.
+    pub badges: Vec<Badges> = []
+    /// Columns whose figures are green above zero and red below.
+    pub signed: Vec<str> = []
 }
 
 /// Lines `from` up to `to` of one row. A row is only cut when it is taller
@@ -30,6 +47,13 @@ struct Layout {
     /// Left edge of each column, plus the right edge of the last.
     x: Vec<i64>
     right: Vec<bool>
+    looks: Vec<Look>
+    title: Vec<Vec<u8>>
+    logo: Option<Logo>
+    logo_w: i64
+    logo_h: i64
+    /// Height of the title and logo on the first page, with the gap below.
+    head: i64
     header_lines: u64
     slices: Vec<Slice>
     pages: Vec<Page>
@@ -39,6 +63,20 @@ struct Layout {
 fn Layout.room(l: Layout, col: u64) -> i64 {
     (l.x[col + 1] - l.x[col] - 2 * PAD_X) * 1000 / SIZE
 }
+
+/// The color and width of a cell's pill, when it is a badge that fits its column.
+fn Layout.badge(l: Layout, col: u64, t: [u8]) -> Option<(Color, i64)> {
+    if l.looks[col] is .Badge { names, colors } {
+        let w = badge_width(t)
+        if t.len() == 0 || w > l.x[col + 1] - l.x[col] - 2 * PAD_X { return .None }
+        for c in t { if c == 10u8 { return .None } }
+        for i in 0u64..names.len() { if same(names[i], t) { return .Some((colors[i], w)) } }
+        return .Some((GRAY, w))
+    }
+    .None
+}
+
+fn badge_width(t: [u8]) -> i64 { text_width(t, HELVETICA_BOLD) * BADGE_SIZE / 1000 + 2 * BADGE_PAD }
 
 fn row_height(lines: u64) -> i64 { lines.to_i64() * LINE + 2 * PAD_Y }
 
@@ -79,7 +117,8 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
     out
 }
 
-fn plan(t: Table, opts: Options) -> Layout {
+fn plan(t: Table, opts: Options) -> Layout fails { Error } {
+    let looks = looks(t, opts)?
     let (width, height): (i64, i64) = if opts.landscape { (84200, 59500) } else { (59500, 84200) }
     let text = t.text.view_of()
     let records = t.starts.len() - 1
@@ -103,14 +142,16 @@ fn plan(t: Table, opts: Options) -> Layout {
                     if lw > w { w = lw }
                 }
             }
+            w = w * SIZE / 1000 + 10
+            if r > 0 && looks[c] is .Badge { .. } { w = badge_width(bytes) }
             if w > widest { widest = w }
             if r > 0 {
                 any = true
                 if figures && !is_figure(bytes) { figures = false }
             }
         }
-        need.push(widest * SIZE / 1000 + 10 + 2 * PAD_X)
-        right.push(any && figures)
+        need.push(widest + 2 * PAD_X)
+        right.push(any && figures && !(looks[c] is .Badge { .. }))
     }
     let x: Vec<i64> = [MARGIN]
     let at = MARGIN
@@ -118,18 +159,45 @@ fn plan(t: Table, opts: Options) -> Layout {
         at = at + w
         x.push(at)
     }
-    let l = Layout { width: width, height: height, x: move x, right: move right, header_lines: 1, slices: [], pages: [] }
+
+    let logo: Option<Logo> = .None
+    let logo_w: i64 = 0
+    let logo_h: i64 = 0
+    if opts.logo.len() > 0 {
+        let pic = read_logo(opts.logo)?
+        logo_h = LOGO_H
+        logo_w = LOGO_H * pic.w.to_i64() / pic.h.to_i64()
+        if logo_w > LOGO_W {
+            logo_w = LOGO_W
+            logo_h = LOGO_W * pic.h.to_i64() / pic.w.to_i64()
+        }
+        logo = .Some(move pic)
+    }
+    let title: Vec<Vec<u8>> = []
+    if !opts.title.is_empty() {
+        let bytes = win(opts.title)
+        wrap(bytes, HELVETICA_BOLD, (width - 2 * MARGIN - logo_w - HEAD_GAP) * 1000 / TITLE_SIZE, mut spans)
+        for i in 0u64..least(spans.len(), MAX_TITLE_LINES) { title.push(bytes[spans[i].a..spans[i].b].to_vec()) }
+    }
+    let head = title.len().to_i64() * TITLE_LINE
+    if logo_h > head { head = logo_h }
+    if head > 0 { head = head + HEAD_GAP }
+
+    let l = Layout {
+        width: width, height: height, x: move x, right: move right, looks: move looks, title: move title,
+        logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], pages: [],
+    }
     let room = [l.room(c) for c in 0u64..t.cols]
     if records > 0 {
-        l.header_lines = least(lines_of(t, 0, room, HELVETICA_BOLD, mut spans), MAX_HEADER_LINES)
+        l.header_lines = least(lines_of(t, l, 0, room, HELVETICA_BOLD, mut spans), MAX_HEADER_LINES)
     }
 
     let full = height - 2 * MARGIN - FOOTER - row_height(l.header_lines)
     let most = ((full - 2 * PAD_Y) / LINE).to_u64()
-    let left = if opts.title.is_empty() { full } else { full - TITLE_SPACE }
+    let left = full - l.head
     let first = 0u64
     for r in 1u64..records {
-        let lines = lines_of(t, r, room, HELVETICA, mut spans)
+        let lines = lines_of(t, l, r, room, HELVETICA, mut spans)
         let from = 0u64
         while from < lines {
             let to = if lines - from > most { from + most } else { lines }
@@ -148,12 +216,13 @@ fn plan(t: Table, opts: Options) -> Layout {
     l
 }
 
-fn lines_of(t: Table, row: u64, room: [i64], font: [i64], mut spans: Vec<Span>) -> u64 {
+fn lines_of(t: Table, l: Layout, row: u64, room: [i64], font: [i64], mut spans: Vec<Span>) -> u64 {
     let lines = 1u64
     let text = t.text.view_of()
     for c in 0u64..t.starts[row + 1] - t.starts[row] {
         let cell = t.cell(row, c)
         if cell.width <= room[c] { continue }
+        if row > 0 && l.badge(c, text[cell.a..cell.b]) is .Some(_) { continue }
         wrap(text[cell.a..cell.b], font, room[c], mut spans)
         if spans.len() > lines { lines = spans.len() }
     }

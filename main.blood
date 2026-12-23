@@ -1,21 +1,70 @@
 namespace bloodpress
 
-const USAGE: str = "usage: bloodpress FILE.csv [-o OUT.pdf] [--title TEXT] [--landscape]\n       FILE may be - to read standard input\n"
+const USAGE: str = "usage: bloodpress FILE.csv [options]     (FILE may be - to read standard input)
+
+  -o OUT.pdf        where to write it (default: FILE.csv.pdf)
+  --title TEXT      title on the first page
+  --logo IMAGE      PNG, JPEG, WebP, GIF or BMP, at the top right
+  --color COLOR     header color: a name or a hex code such as #c5203a
+  --badge COLUMN    show a column as colored pills; pick colors with
+                    --badge Status:Active=green,Lost=red
+  --signed COLUMN   green figures above zero, red below
+  --landscape       turn the page sideways
+
+  color names: red green blue amber purple teal pink gray navy"
+
+/// `Status` or `Status:Active=green,Lost=red`.
+fn parse_badge(spec: str) -> Option<Badges> {
+    let column = spec.split(":")[0].clone()
+    let colors: Vec<(str, Color)> = []
+    if column.len() < spec.len() {
+        let rest: str = spec[column.len() + 1..spec.len()].clone()
+        for pair in rest.split(",") {
+            let parts = pair.split("=")
+            if parts.len() != 2 { return .None }
+            let .Some(color) = Color.parse(parts[1]) else { return .None }
+            colors.push((parts[0].clone(), color))
+        }
+    }
+    .Some(Badges { column: move column, colors: move colors })
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let input = ""
         let output = ""
+        let logo = ""
         let opts = Options {}
         let i = 0u64
         while i < args.len() {
             let a = args[i].clone()
             if a == "--landscape" {
                 opts.landscape = true
-            } else if (a == "-o" || a == "--title") && i + 1 < args.len() {
+            } else if (a == "-o" || a == "--title" || a == "--logo" || a == "--color" || a == "--badge" || a == "--signed") && i + 1 < args.len() {
                 i = i + 1
-                if a == "-o" { output = args[i].clone() } else { opts.title = args[i].clone() }
+                let v = args[i].clone()
+                if a == "-o" {
+                    output = move v
+                } else if a == "--title" {
+                    opts.title = move v
+                } else if a == "--logo" {
+                    logo = move v
+                } else if a == "--signed" {
+                    opts.signed.push(move v)
+                } else if a == "--color" {
+                    let .Some(color) = Color.parse(v) else {
+                        std.sys.Stdio.eprintln("bloodpress: $v is not a color; try red or #c5203a")
+                        return 2u8
+                    }
+                    opts.accent = color
+                } else {
+                    let .Some(badge) = parse_badge(v) else {
+                        std.sys.Stdio.eprintln("bloodpress: can't read --badge $v; try Status:Active=green,Lost=red")
+                        return 2u8
+                    }
+                    opts.badges.push(move badge)
+                }
             } else if input.is_empty() && (a == "-" || !a.starts_with("-")) {
                 input = move a
             } else {
@@ -37,8 +86,9 @@ pub fn main() -> u8 {
             } else {
                 std.sys.Fs.read(input)?
             }
+            if !logo.is_empty() { opts.logo = std.sys.Fs.read(logo)? }
             let t = read_csv(data)?
-            std.sys.Fs.write(output, render(t, opts))?
+            std.sys.Fs.write(output, render(t, opts)?)?
             let rows = t.rows()
             std.sys.Stdio.eprintln("$rows rows -> $output")
             if t.lost > 0 {
@@ -48,7 +98,16 @@ pub fn main() -> u8 {
             0u8
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("bloodpress: could not read $input or write $output")
+                let also = if logo.is_empty() { "" } else { " or $logo" }
+                std.sys.Stdio.eprintln("bloodpress: could not read $input$also or write $output")
+                1u8
+            }
+            Error.NoColumn { name } => {
+                std.sys.Stdio.eprintln("bloodpress: $input has no column named $name")
+                1u8
+            }
+            Error.BadLogo => {
+                std.sys.Stdio.eprintln("bloodpress: $logo is not an image it can read")
                 1u8
             }
             csv.Error.UnclosedQuote { line, .. } | csv.Error.BareQuote { line, .. } | csv.Error.TrailingAfterQuote { line, .. } | csv.Error.FieldTooLarge { line, .. } | csv.Error.TooManyFields { line, .. } => {

@@ -58,7 +58,7 @@ test "a row taller than a page continues on the next one" {
     }
     csv.push_str("\"\n")
     let t = read_csv(csv.view_of())?
-    let l = plan(t, Options {})
+    let l = plan(t, Options {})?
     assert l.pages.len() > 2
     let next = 0u64
     for s in l.slices {
@@ -72,9 +72,67 @@ test "empty and uneven files still give a PDF" {
     provide { std.tasks.Tasks.Deterministic } {
         for text in ["", "a,b", "a,b\n1\n1,2,3\n\n"] {
             let t = read_csv(std.bytes.of_str(text))?
-            let pdf = render(t, Options { title: "Ñ (1)" })
+            let pdf = render(t, Options { title: "Ñ (1)" })?
             assert pdf[0] == '%'
             assert pdf.len() > 500
         }
     }
+}
+
+test "colors parse, and text in them stays readable" {
+    assert Color.parse("#C5203a") == .Some(RED)
+    assert Color.parse("fff") == .Some(WHITE)
+    assert Color.parse("navy") == .Some(NAVY)
+    assert Color.parse("#12345") == .None
+    assert Color.parse("crimsonish") == .None
+    assert WHITE.readable().luma() <= 106
+    assert WHITE.on() == INK
+    assert NAVY.on() == WHITE
+}
+
+test "badge options read a column and its colors" {
+    let .Some(plain) = parse_badge("Status") else { assert false; return }
+    assert plain.column == "Status"
+    assert plain.colors.len() == 0
+    let .Some(b) = parse_badge("Status:Active=green,Lost=#c5203a") else { assert false; return }
+    assert b.colors.len() == 2
+    assert b.colors[1].0 == "Lost"
+    assert b.colors[1].1 == RED
+    assert parse_badge("Status:Active") is .None
+    assert parse_badge("Status:Active=nope") is .None
+}
+
+test "figures take the color of their sign" {
+    assert sign_color(std.bytes.of_str("+4,5%")) == .Some(GREEN)
+    assert sign_color(std.bytes.of_str("-$ 10")) == .Some(RED)
+    assert sign_color(std.bytes.of_str("0,00%")) == .None
+    assert sign_color(std.bytes.of_str("n/a")) == .None
+}
+
+test "chosen badge colors win and the rest get their own" {
+    let t = read_csv(std.bytes.of_str("n,s\n1,A\n2,B\n3,C\n4,B\n"))?
+    let l = plan(t, Options { badges: [Badges { column: "s", colors: [("B", RED)] }] })?
+    let .Some(a) = l.badge(1, std.bytes.of_str("A")) else { assert false; return }
+    let .Some(b) = l.badge(1, std.bytes.of_str("B")) else { assert false; return }
+    let .Some(c) = l.badge(1, std.bytes.of_str("C")) else { assert false; return }
+    assert b.0 == RED
+    assert a.0 != c.0
+}
+
+test "a wrong column or logo is an error, not a broken PDF" {
+    let t = read_csv(std.bytes.of_str("a,b\n1,2\n"))?
+    let column = try { page_count(t, Options { signed: ["nope"] })?; "" } catch { Error.NoColumn { name } => name, Error.BadLogo => "logo" }
+    assert column == "nope"
+    let logo = try { page_count(t, Options { logo: [1u8, 2u8, 3u8] })?; "" } catch { Error.NoColumn { name } => name, Error.BadLogo => "logo" }
+    assert logo == "logo"
+}
+
+test "a logo keeps its proportions inside its box" {
+    let wide = image.png_encode(image.Image { w: 200, h: 10, pixels: [128u8 for _ in 0..8000] })?
+    let t = read_csv(std.bytes.of_str("a\n1\n"))?
+    let l = plan(t, Options { logo: move wide })?
+    assert l.logo_w == LOGO_W
+    assert l.logo_h == LOGO_W / 20
+    let .Some(pic) = l.logo else { assert false; return }
+    assert pic.mask.len() > 0
 }

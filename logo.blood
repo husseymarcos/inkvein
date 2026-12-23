@@ -1,0 +1,58 @@
+namespace bloodpress
+
+/// A picture ready to go into the PDF.
+struct Logo {
+    w: u32
+    h: u32
+    /// JPEG as it came, or zlib-compressed RGB.
+    data: Vec<u8>
+    jpeg: bool
+    gray: bool
+    /// zlib-compressed opacity, empty when the picture is opaque.
+    mask: Vec<u8>
+}
+
+/// Wider pictures are scaled down: a logo prints about 5 cm wide.
+const MAX_LOGO_PIXELS: u32 = 1000
+
+fn read_logo(bytes: [u8]) -> Logo fails { Error } {
+    try { load_logo(bytes)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.BadLogo }
+}
+
+priv fn load_logo(bytes: [u8]) -> Logo fails { image.Error } {
+    let caps = image.Caps.default()
+    let head = image.inspect(bytes, caps)?
+    if head.w == 0 || head.h == 0 { fail image.Error.Malformed }
+    let pic = image.decode(bytes, caps)?
+    // PDF readers take JPEG directly, so a small one goes in untouched.
+    if head.format == .Jpeg && head.channels != 4u8 && head.w <= MAX_LOGO_PIXELS && head.h <= MAX_LOGO_PIXELS {
+        return Logo { w: head.w, h: head.h, data: bytes.to_vec(), jpeg: true, gray: head.channels == 1u8, mask: [] }
+    }
+    let side = if pic.w > pic.h { pic.w } else { pic.h }
+    if side > MAX_LOGO_PIXELS {
+        let w = pic.w * MAX_LOGO_PIXELS / side
+        let h = pic.h * MAX_LOGO_PIXELS / side
+        pic = image.resample(pic, if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h }, .Lanczos)?
+    }
+    let rgb: Vec<u8> = Vec.with_capacity(pic.pixels.len() / 4 * 3)
+    let alpha: Vec<u8> = Vec.with_capacity(pic.pixels.len() / 4)
+    let opaque = true
+    let i = 0u64
+    while i < pic.pixels.len() {
+        rgb.push(pic.pixels[i])
+        rgb.push(pic.pixels[i + 1])
+        rgb.push(pic.pixels[i + 2])
+        let a = pic.pixels[i + 3]
+        alpha.push(a)
+        if a != 255u8 { opaque = false }
+        i = i + 4
+    }
+    Logo {
+        w: pic.w,
+        h: pic.h,
+        data: std.compress.deflate.deflate_zlib(rgb),
+        jpeg: false,
+        gray: false,
+        mask: if opaque { [] } else { std.compress.deflate.deflate_zlib(alpha) },
+    }
+}

@@ -1,0 +1,76 @@
+namespace bloodpress
+
+/// One cell: its bytes in `Table.text`, and its width in 1/1000 em. `width`
+/// is `MULTILINE` when the text has a line break of its own.
+@derive(Copy)
+struct Cell { a: u64, b: u64, width: i64 }
+
+const MULTILINE: i64 = 1_000_000_000
+
+/// A CSV file read into memory. The first record is the header.
+pub struct Table {
+    text: std.bytes.Bytes
+    cells: Vec<Cell>
+    /// Where each record starts in `cells`, plus one final end.
+    starts: Vec<u64>
+    cols: u64
+    /// Characters the built-in fonts can't show, printed as `?`.
+    pub lost: u64
+}
+
+/// Body rows, without the header.
+pub fn Table.rows(t: Table) -> u64 {
+    if t.starts.len() < 2 { 0 } else { t.starts.len() - 2 }
+}
+
+fn Table.cell(t: Table, row: u64, col: u64) -> Cell {
+    let at = t.starts[row] + col
+    if at < t.starts[row + 1] { t.cells[at] } else { Cell { a: 0, b: 0, width: 0 } }
+}
+
+/// Picks `,`, `;` or tab: whichever the first line has most of. Excel writes
+/// `;` wherever the comma is the decimal mark.
+pub fn sniff_delimiter(data: [u8]) -> u8 {
+    let comma = 0u64
+    let semi = 0u64
+    let tab = 0u64
+    let quoted = false
+    for c in data {
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == 10u8 { break }
+        if c == ',' { comma = comma + 1 }
+        if c == ';' { semi = semi + 1 }
+        if c == 9u8 { tab = tab + 1 }
+    }
+    if semi > comma && semi >= tab { ';' } else if tab > comma { 9u8 } else { ',' }
+}
+
+pub fn read_csv(data: [u8]) -> Table fails { csv.Error } {
+    let opts = csv.Options { delimiter: sniff_delimiter(data) }
+    let utf8 = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
+    let text = std.bytes.Bytes.with_capacity(data.len())
+    let cells: Vec<Cell> = []
+    let starts: Vec<u64> = [0u64]
+    let cols = 0u64
+    let lost = 0u64
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    while cur.next_record(data, opts, mut rec)? is .Some(row) {
+        if row.fields == 0 { continue }
+        let font: [i64] = if starts.len() == 1 { HELVETICA_BOLD } else { HELVETICA }
+        for i in 0u64..rec.len() {
+            let a = text.len()
+            lost = lost + push_win_ansi(mut text, rec.field(i), utf8)
+            let b = text.len()
+            let width: i64 = 0
+            for c in text.view_of()[a..b] {
+                if c == 10u8 { width = MULTILINE } else { width = width + font[c.to_u64()] }
+            }
+            cells.push(Cell { a: a, b: b, width: width })
+        }
+        if rec.len() > cols { cols = rec.len() }
+        starts.push(cells.len())
+    }
+    Table { text: move text, cells: move cells, starts: move starts, cols: cols, lost: lost }
+}

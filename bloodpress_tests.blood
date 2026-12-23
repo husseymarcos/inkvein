@@ -1,0 +1,80 @@
+namespace bloodpress
+
+fn lines(t: str, max: i64) -> Vec<str> fails { std.Malformed } {
+    let spans: Vec<Span> = []
+    let b = std.bytes.of_str(t)
+    wrap(b, HELVETICA, max, mut spans)
+    let out: Vec<str> = []
+    for s in spans { out.push(std.text.from_utf8_slice(b[s.a..s.b])?) }
+    out
+}
+
+test "wraps at spaces, inside long words and at line breaks" {
+    // Helvetica digits are 556 wide and a space 278.
+    assert lines("11 22 33", 2502)? == ["11 22", "33"]
+    assert lines("11 22 33", 2501)? == ["11", "22", "33"]
+    assert lines("11111", 1112)? == ["11", "11", "1"]
+    assert lines("1\n\n2", 9999)? == ["1", "", "2"]
+    assert lines("", 1000)? == [""]
+    assert lines("1", 10)? == ["1"]
+}
+
+test "finds the delimiter Excel used" {
+    assert sniff_delimiter(std.bytes.of_str("a;b;c\n1,5;2;3")) == ';'
+    assert sniff_delimiter(std.bytes.of_str("a,b\n1;2;3;4")) == ','
+    assert sniff_delimiter(std.bytes.of_str("a\tb")) == 9u8
+    assert sniff_delimiter(std.bytes.of_str("\"a;b;c\",d")) == ','
+}
+
+test "reads UTF-8 and Windows text as the same bytes" {
+    let utf = std.bytes.Bytes.new()
+    assert push_win_ansi(mut utf, std.bytes.of_str("Ñandú €5 “x” 漢"), true) == 1
+    let win = std.bytes.Bytes.new()
+    let raw: [u8] = [209u8, 'a', 'n', 'd', 250u8, ' ', 128u8, '5', ' ', 147u8, 'x', 148u8, ' ', '?']
+    assert push_win_ansi(mut win, raw, false) == 0
+    assert utf.view_of() == win.view_of()
+}
+
+test "only plain figures are aligned right" {
+    assert is_figure(std.bytes.of_str("$ 1.234,50"))
+    assert is_figure(std.bytes.of_str("-3%"))
+    assert !is_figure(std.bytes.of_str("12 kg"))
+    assert !is_figure(std.bytes.of_str("-"))
+}
+
+test "columns fill the page and narrow ones keep what they need" {
+    let a = fit_columns([100, 300], 800)
+    assert a == [200, 600]
+    let b = fit_columns([100, 5000, 5000], 1100)
+    assert b == [100, 500, 500]
+}
+
+test "a row taller than a page continues on the next one" {
+    let csv = std.bytes.Bytes.new()
+    csv.push_str("note\n\"")
+    for i in 0u64..200u64 {
+        csv.push_u64(i)
+        csv.push_byte(10u8)
+    }
+    csv.push_str("\"\n")
+    let t = read_csv(csv.view_of())?
+    let l = plan(t, Options {})
+    assert l.pages.len() > 2
+    let next = 0u64
+    for s in l.slices {
+        assert s.from == next
+        next = s.to
+    }
+    assert next == 201
+}
+
+test "empty and uneven files still give a PDF" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for text in ["", "a,b", "a,b\n1\n1,2,3\n\n"] {
+            let t = read_csv(std.bytes.of_str(text))?
+            let pdf = render(t, Options { title: "Ñ (1)" })
+            assert pdf[0] == '%'
+            assert pdf.len() > 500
+        }
+    }
+}

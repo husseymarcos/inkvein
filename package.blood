@@ -1,0 +1,6 @@
+Package {
+    name: "bloodpress"
+    version: "0.1.0"
+    entry: "bloodpress.main"
+    deps: [Dep { name: "csv", source: .Blood }]
+}

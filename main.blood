@@ -1,0 +1,60 @@
+namespace bloodpress
+
+const USAGE: str = "usage: bloodpress FILE.csv [-o OUT.pdf] [--title TEXT] [--landscape]\n       FILE may be - to read standard input\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let input = ""
+        let output = ""
+        let opts = Options {}
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a == "--landscape" {
+                opts.landscape = true
+            } else if (a == "-o" || a == "--title") && i + 1 < args.len() {
+                i = i + 1
+                if a == "-o" { output = args[i].clone() } else { opts.title = args[i].clone() }
+            } else if input.is_empty() && (a == "-" || !a.starts_with("-")) {
+                input = move a
+            } else {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+            i = i + 1
+        }
+        if input.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        if output.is_empty() { output = if input == "-" { "out.pdf" } else { "$input.pdf" } }
+        try {
+            let data = if input == "-" {
+                let b = std.bytes.Bytes.new()
+                while std.sys.Stdio.read_in(mut b)? > 0 {}
+                std.bytes.Bytes.into_vec(move b)
+            } else {
+                std.sys.Fs.read(input)?
+            }
+            let t = read_csv(data)?
+            std.sys.Fs.write(output, render(t, opts))?
+            let rows = t.rows()
+            std.sys.Stdio.eprintln("$rows rows -> $output")
+            if t.lost > 0 {
+                let lost = t.lost
+                std.sys.Stdio.eprintln("warning: $lost characters are not in the built-in fonts and were printed as ?")
+            }
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodpress: could not read $input or write $output")
+                1u8
+            }
+            csv.Error.UnclosedQuote { line, .. } | csv.Error.BareQuote { line, .. } | csv.Error.TrailingAfterQuote { line, .. } | csv.Error.FieldTooLarge { line, .. } | csv.Error.TooManyFields { line, .. } => {
+                std.sys.Stdio.eprintln("bloodpress: $input has a mistake on line $line, such as a quote that is never closed")
+                1u8
+            }
+        }
+    }
+}

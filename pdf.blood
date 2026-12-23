@@ -1,0 +1,217 @@
+namespace bloodpress
+
+/// Renders the table as a finished PDF. Pages are drawn and compressed in
+/// parallel; the bytes are the same whatever the number of threads.
+pub fn render(t: Table, opts: Options) -> Vec<u8> needs { std.tasks.Tasks } {
+    let l = plan(t, opts)
+    let title = std.bytes.Bytes.new()
+    let _ = push_win_ansi(mut title, std.bytes.of_str(opts.title), true)
+    let numbers = [k for k in 0u64..l.pages.len()]
+    let streams = std.tasks.par_map_dynamic(numbers, 4) { k =>
+        std.compress.deflate.deflate_zlib(draw_page(t, l, title.view_of(), k).view_of())
+    }
+    assemble(streams, l, opts.title)
+}
+
+/// How many pages `render` will produce.
+pub fn page_count(t: Table, opts: Options) -> u64 { plan(t, opts).pages.len() }
+
+fn num(mut o: std.bytes.Bytes, n: i64) {
+    let v = n
+    if v < 0 {
+        o.push_byte('-')
+        v = -v
+    }
+    o.push_i64(v / 100)
+    let f = v % 100
+    if f > 0 {
+        o.push_byte('.')
+        o.push_byte(48u8 + (f / 10).to_u8())
+        if f % 10 > 0 { o.push_byte(48u8 + (f % 10).to_u8()) }
+    }
+    o.push_byte(' ')
+}
+
+fn rect(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, h: i64) {
+    num(mut o, x)
+    num(mut o, y)
+    num(mut o, w)
+    num(mut o, h)
+    o.push_str("re f\n")
+}
+
+/// Shows `t` at an absolute position, inside a text block.
+fn show(mut o: std.bytes.Bytes, t: [u8], x: i64, y: i64) {
+    o.push_str("1 0 0 1 ")
+    num(mut o, x)
+    num(mut o, y)
+    o.push_str("Tm (")
+    for c in t {
+        if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
+        o.push_byte(c)
+    }
+    o.push_str(") Tj\n")
+}
+
+fn draw_page(t: Table, l: Layout, title: [u8], k: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(16384)
+    let page = l.pages[k]
+    let table_w = l.width - 2 * MARGIN
+    let top = l.height - MARGIN
+    if k == 0 && title.len() > 0 {
+        o.push_str("BT 0.06 0.14 0.31 rg /B 16 Tf ")
+        show(mut o, title, MARGIN, top - 1400)
+        o.push_str("ET\n")
+        top = top - TITLE_SPACE
+    }
+    let head = row_height(l.header_lines)
+    o.push_str("0.06 0.14 0.31 rg ")
+    rect(mut o, MARGIN, top - head, table_w, head)
+    o.push_str("0.94 0.96 0.98 rg\n")
+    let y = top - head
+    for s in l.slices.view_of()[page.a..page.b] {
+        let h = row_height(s.to - s.from)
+        if s.row % 2 == 0 { rect(mut o, MARGIN, y - h, table_w, h) }
+        y = y - h
+    }
+
+    let spans: Vec<Span> = []
+    o.push_str("BT 1 g /B 8.5 Tf ")
+    draw_row(mut o, t, l, Slice { row: 0, from: 0, to: l.header_lines }, top, HELVETICA_BOLD, mut spans)
+    o.push_str("0.13 0.17 0.25 rg /R 8.5 Tf ")
+    y = top - head
+    for s in l.slices.view_of()[page.a..page.b] {
+        draw_row(mut o, t, l, s, y, HELVETICA, mut spans)
+        y = y - row_height(s.to - s.from)
+    }
+    let label = std.bytes.Bytes.new()
+    label.push_u64(k + 1)
+    label.push_str(" / ")
+    label.push_u64(l.pages.len())
+    o.push_str("0.36 0.42 0.52 rg ")
+    show(mut o, label.view_of(), l.width - MARGIN - text_width(label.view_of(), HELVETICA) * SIZE / 1000, MARGIN)
+    o.push_str("ET\n")
+    o
+}
+
+fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, font: [i64], mut spans: Vec<Span>) {
+    if t.starts.len() < 2 { return }
+    let text = t.text.view_of()
+    for c in 0u64..t.starts[s.row + 1] - t.starts[s.row] {
+        let cell = t.cell(s.row, c)
+        if cell.a == cell.b { continue }
+        let bytes = text[cell.a..cell.b]
+        if cell.width <= l.room(c) {
+            if s.from == 0 { place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE) }
+            continue
+        }
+        wrap(bytes, font, l.room(c), mut spans)
+        let y = top - PAD_Y - SIZE
+        for i in s.from..least(s.to, spans.len()) {
+            let line = bytes[spans[i].a..spans[i].b]
+            place(mut o, line, text_width(line, font), l, c, y)
+            y = y - LINE
+        }
+    }
+}
+
+fn place(mut o: std.bytes.Bytes, line: [u8], width: i64, l: Layout, col: u64, y: i64) {
+    if line.len() == 0 { return }
+    let x = if l.right[col] { l.x[col + 1] - PAD_X - width * SIZE / 1000 } else { l.x[col] + PAD_X }
+    show(mut o, line, x, y)
+}
+
+fn begin(mut o: std.bytes.Bytes, mut at: Vec<u64>) {
+    at.push(o.len())
+    o.push_u64(at.len())
+    o.push_str(" 0 obj\n")
+}
+
+fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
+    let size = 4096u64
+    for s in streams { size = size + s.len() + 320 }
+    let o = std.bytes.Bytes.with_capacity(size)
+    let at: Vec<u64> = []
+    o.push_str("%PDF-1.4\n%")
+    for _ in 0..4 { o.push_byte(226u8) }
+    o.push_byte(10u8)
+    begin(mut o, mut at)
+    o.push_str("<</Type/Catalog/Pages 2 0 R>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Type/Pages/MediaBox[0 0 ")
+    num(mut o, l.width)
+    num(mut o, l.height)
+    o.push_str("]/Resources<</Font<</R 3 0 R/B 4 0 R>>>>/Count ")
+    o.push_u64(streams.len())
+    o.push_str("/Kids[")
+    for k in 0u64..streams.len() {
+        o.push_u64(6 + 2 * k)
+        o.push_str(" 0 R ")
+    }
+    o.push_str("]>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Producer(Bloodpress)")
+    if !title.is_empty() {
+        o.push_str("/Title<FEFF")
+        push_utf16_hex(mut o, std.bytes.of_str(title))
+        o.push_byte('>')
+    }
+    o.push_str(">>\nendobj\n")
+    for s in streams {
+        begin(mut o, mut at)
+        o.push_str("<</Type/Page/Parent 2 0 R/Contents ")
+        o.push_u64(at.len() + 1)
+        o.push_str(" 0 R>>\nendobj\n")
+        begin(mut o, mut at)
+        o.push_str("<</Filter/FlateDecode/Length ")
+        o.push_u64(s.len())
+        o.push_str(">>stream\n")
+        o.push_bytes(s.view_of())
+        o.push_str("\nendstream\nendobj\n")
+    }
+    let xref = o.len()
+    o.push_str("xref\n0 ")
+    o.push_u64(at.len() + 1)
+    o.push_str("\n0000000000 65535 f \n")
+    for v in at {
+        let digits = std.bytes.Bytes.new()
+        digits.push_u64(v)
+        for _ in digits.len()..10u64 { o.push_byte('0') }
+        o.push_bytes(digits.view_of())
+        o.push_str(" 00000 n \n")
+    }
+    o.push_str("trailer<</Size ")
+    o.push_u64(at.len() + 1)
+    o.push_str("/Root 1 0 R/Info 5 0 R>>\nstartxref\n")
+    o.push_u64(xref)
+    o.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move o)
+}
+
+fn push_utf16_hex(mut o: std.bytes.Bytes, t: [u8]) {
+    let i = 0u64
+    while i < t.len() {
+        let b = t[i].to_u32()
+        let n = if b >= 240 { 4u64 } else if b >= 224 { 3u64 } else if b >= 192 { 2u64 } else { 1u64 }
+        let cp = if n == 4 { b & 7 } else if n == 3 { b & 15 } else if n == 2 { b & 31 } else { b }
+        for k in 1u64..n { cp = (cp << 6) | (t[i + k].to_u32() & 63) }
+        i = i + n
+        if cp >= 65536 {
+            push_hex4(mut o, 55296 + ((cp - 65536) >> 10))
+            push_hex4(mut o, 56320 + ((cp - 65536) & 1023))
+        } else {
+            push_hex4(mut o, cp)
+        }
+    }
+}
+
+fn push_hex4(mut o: std.bytes.Bytes, v: u32) {
+    for shift in [12u32, 8u32, 4u32, 0u32] {
+        let d = ((v >> shift) & 15).to_u8()
+        o.push_byte(if d < 10u8 { 48u8 + d } else { 55u8 + d })
+    }
+}

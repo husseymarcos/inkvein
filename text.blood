@@ -1,0 +1,111 @@
+namespace bloodpress
+
+/// Appends `src` to `out` in WinAnsi, the encoding of the built-in PDF fonts,
+/// and returns how many characters had no equivalent and became `?`.
+///
+/// Files that aren't valid UTF-8 are read as WinAnsi already: that is how
+/// Excel on Windows saves a plain CSV.
+pub fn push_win_ansi(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
+    let lost = 0u64
+    let i = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if b < 128u8 || !utf8 {
+            push_char(mut out, b)
+            i = i + 1
+            continue
+        }
+        let n = if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else { 2u64 }
+        let cp = if n == 4 { b.to_u32() & 7 } else if n == 3 { b.to_u32() & 15 } else { b.to_u32() & 31 }
+        for k in 1u64..n { cp = (cp << 6) | (src[i + k].to_u32() & 63) }
+        i = i + n
+        let c = win_ansi(cp)
+        if c == 0u8 { continue }
+        if c == 1u8 {
+            lost = lost + 1
+            out.push_byte('?')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    lost
+}
+
+priv fn push_char(mut out: std.bytes.Bytes, b: u8) {
+    if b >= 32u8 && b != 127u8 || b == 10u8 {
+        out.push_byte(b)
+    } else if b == 9u8 {
+        out.push_byte(32u8)
+    }
+}
+
+/// The WinAnsi byte for a code point of 128 or more: 0 when it is invisible
+/// and can be dropped, 1 when the font has no such character.
+priv fn win_ansi(cp: u32) -> u8 {
+    if cp == 160 { return 32u8 }
+    if cp > 160 && cp < 256 { return cp.to_u8() }
+    match cp {
+        8364 => 128u8, 8218 => 130u8, 402 => 131u8, 8222 => 132u8, 8230 => 133u8,
+        8224 => 134u8, 8225 => 135u8, 710 => 136u8, 8240 => 137u8, 352 => 138u8,
+        8249 => 139u8, 338 => 140u8, 381 => 142u8, 8216 => 145u8, 8217 => 146u8,
+        8220 => 147u8, 8221 => 148u8, 8226 => 149u8, 8211 => 150u8, 8212 => 151u8,
+        732 => 152u8, 8482 => 153u8, 353 => 154u8, 8250 => 155u8, 339 => 156u8,
+        382 => 158u8, 376 => 159u8,
+        8722 | 8208 | 8209 => 45u8,
+        8239 | 8201 => 32u8,
+        8203 | 8204 | 8205 | 8288 | 65279 => 0u8,
+        _ => 1u8,
+    }
+}
+
+/// A line of a cell: the bytes from `a` up to `b`.
+@derive(Copy)
+pub struct Span { pub a: u64, pub b: u64 }
+
+/// Splits `t` into lines at most `max` wide (1/1000 em), at spaces when it
+/// can and inside a word when the word alone is too wide.
+pub fn wrap(t: [u8], font: [i64], max: i64, mut out: Vec<Span>) {
+    out.clear()
+    let start = 0u64
+    let space = 0u64
+    let w: i64 = 0
+    let i = 0u64
+    while i < t.len() {
+        let c = t[i]
+        if c == 10u8 {
+            out.push(Span { a: start, b: i })
+            i = i + 1
+            start = i
+            space = i
+            w = 0
+            continue
+        }
+        let cw = font[c.to_u64()]
+        if w + cw > max && i > start {
+            if c == 32u8 {
+                out.push(Span { a: start, b: i })
+                start = i + 1
+            } else if space > start {
+                out.push(Span { a: start, b: space })
+                start = space + 1
+            } else {
+                out.push(Span { a: start, b: i })
+                start = i
+            }
+            i = start
+            space = start
+            w = 0
+            continue
+        }
+        if c == 32u8 { space = i }
+        w = w + cw
+        i = i + 1
+    }
+    out.push(Span { a: start, b: t.len() })
+}
+
+pub fn text_width(t: [u8], font: [i64]) -> i64 {
+    let w: i64 = 0
+    for c in t { w = w + font[c.to_u64()] }
+    w
+}

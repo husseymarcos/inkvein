@@ -1,0 +1,163 @@
+namespace bloodpress
+
+// Every length on the page is an integer: hundredths of a point.
+const MARGIN: i64 = 3600
+const PAD_X: i64 = 500
+const PAD_Y: i64 = 400
+const SIZE: i64 = 850
+const LINE: i64 = 1100
+const TITLE_SPACE: i64 = 3000
+const FOOTER: i64 = 1800
+const MAX_HEADER_LINES: u64 = 6
+
+pub struct Options {
+    /// Printed on the first page and shown as the document's name.
+    pub title: str = ""
+    pub landscape: bool = false
+}
+
+/// Lines `from` up to `to` of one row. A row is only cut when it is taller
+/// than a whole page.
+@derive(Copy)
+struct Slice { row: u64, from: u64, to: u64 }
+
+@derive(Copy)
+struct Page { a: u64, b: u64 }
+
+struct Layout {
+    width: i64
+    height: i64
+    /// Left edge of each column, plus the right edge of the last.
+    x: Vec<i64>
+    right: Vec<bool>
+    header_lines: u64
+    slices: Vec<Slice>
+    pages: Vec<Page>
+}
+
+/// Text width a column leaves for its cells, in 1/1000 em.
+fn Layout.room(l: Layout, col: u64) -> i64 {
+    (l.x[col + 1] - l.x[col] - 2 * PAD_X) * 1000 / SIZE
+}
+
+fn row_height(lines: u64) -> i64 { lines.to_i64() * LINE + 2 * PAD_Y }
+
+/// A figure such as `$ 1.234,50`, `-3`, `12%` or `USD`-less amounts: digits
+/// with only money and number marks around them.
+fn is_figure(t: [u8]) -> bool {
+    let digit = false
+    for c in t {
+        if c >= '0' && c <= '9' { digit = true; continue }
+        if !(c == '.' || c == ',' || c == '-' || c == '+' || c == '%' || c == '$' || c == ' ' || c == 128u8) { return false }
+    }
+    digit
+}
+
+/// Shares `total` out. Columns that need less than an even share get what
+/// they need; the rest split what's left.
+fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
+    let sum: i64 = 0
+    for n in need { sum = sum + n }
+    if sum <= total && sum > 0 { return [n + (total - sum) * n / sum for n in need] }
+    let out: Vec<i64> = [0 for _ in need]
+    let left = total
+    let open = need.len().to_i64()
+    let again = true
+    while again && open > 0 {
+        again = false
+        let share = left / open
+        for i in 0u64..need.len() {
+            if out[i] == 0 && need[i] <= share {
+                out[i] = need[i]
+                left = left - need[i]
+                open = open - 1
+                again = true
+            }
+        }
+    }
+    for i in 0u64..need.len() { if out[i] == 0 { out[i] = left / open } }
+    out
+}
+
+fn plan(t: Table, opts: Options) -> Layout {
+    let (width, height): (i64, i64) = if opts.landscape { (84200, 59500) } else { (59500, 84200) }
+    let text = t.text.view_of()
+    let records = t.starts.len() - 1
+    let need: Vec<i64> = []
+    let right: Vec<bool> = []
+    let spans: Vec<Span> = []
+    for c in 0u64..t.cols {
+        let widest: i64 = 0
+        let figures = true
+        let any = false
+        for r in 0u64..records {
+            let cell = t.cell(r, c)
+            if cell.a == cell.b { continue }
+            let bytes = text[cell.a..cell.b]
+            let w = cell.width
+            if w >= MULTILINE {
+                w = 0
+                wrap(bytes, HELVETICA_BOLD, MULTILINE, mut spans)
+                for s in spans {
+                    let lw = text_width(bytes[s.a..s.b], HELVETICA_BOLD)
+                    if lw > w { w = lw }
+                }
+            }
+            if w > widest { widest = w }
+            if r > 0 {
+                any = true
+                if figures && !is_figure(bytes) { figures = false }
+            }
+        }
+        need.push(widest * SIZE / 1000 + 10 + 2 * PAD_X)
+        right.push(any && figures)
+    }
+    let x: Vec<i64> = [MARGIN]
+    let at = MARGIN
+    for w in fit_columns(need, width - 2 * MARGIN) {
+        at = at + w
+        x.push(at)
+    }
+    let l = Layout { width: width, height: height, x: move x, right: move right, header_lines: 1, slices: [], pages: [] }
+    let room = [l.room(c) for c in 0u64..t.cols]
+    if records > 0 {
+        l.header_lines = least(lines_of(t, 0, room, HELVETICA_BOLD, mut spans), MAX_HEADER_LINES)
+    }
+
+    let full = height - 2 * MARGIN - FOOTER - row_height(l.header_lines)
+    let most = ((full - 2 * PAD_Y) / LINE).to_u64()
+    let left = if opts.title.is_empty() { full } else { full - TITLE_SPACE }
+    let first = 0u64
+    for r in 1u64..records {
+        let lines = lines_of(t, r, room, HELVETICA, mut spans)
+        let from = 0u64
+        while from < lines {
+            let to = if lines - from > most { from + most } else { lines }
+            let h = row_height(to - from)
+            if h > left {
+                l.pages.push(Page { a: first, b: l.slices.len() })
+                first = l.slices.len()
+                left = full
+            }
+            l.slices.push(Slice { row: r, from: from, to: to })
+            left = left - h
+            from = to
+        }
+    }
+    l.pages.push(Page { a: first, b: l.slices.len() })
+    l
+}
+
+fn lines_of(t: Table, row: u64, room: [i64], font: [i64], mut spans: Vec<Span>) -> u64 {
+    let lines = 1u64
+    let text = t.text.view_of()
+    for c in 0u64..t.starts[row + 1] - t.starts[row] {
+        let cell = t.cell(row, c)
+        if cell.width <= room[c] { continue }
+        wrap(text[cell.a..cell.b], font, room[c], mut spans)
+        if spans.len() > lines { lines = spans.len() }
+    }
+    lines
+}
+
+fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

@@ -112,18 +112,18 @@ test "figures take the color of their sign" {
 test "chosen badge colors win and the rest get their own" {
     let t = read_csv(std.bytes.of_str("n,s\n1,A\n2,B\n3,C\n4,B\n"))?
     let l = plan(t, Options { badges: [Badges { column: "s", colors: [("B", RED)] }] })?
-    let .Some(a) = l.badge(1, std.bytes.of_str("A")) else { assert false; return }
-    let .Some(b) = l.badge(1, std.bytes.of_str("B")) else { assert false; return }
-    let .Some(c) = l.badge(1, std.bytes.of_str("C")) else { assert false; return }
+    let .Some(a) = l.badge(t, 1, t.cell(1, 1)) else { assert false; return }
+    let .Some(b) = l.badge(t, 1, t.cell(2, 1)) else { assert false; return }
+    let .Some(c) = l.badge(t, 1, t.cell(3, 1)) else { assert false; return }
     assert b.0 == RED
     assert a.0 != c.0
 }
 
 test "a wrong column or logo is an error, not a broken PDF" {
     let t = read_csv(std.bytes.of_str("a,b\n1,2\n"))?
-    let column = try { page_count(t, Options { signed: ["nope"] })?; "" } catch { Error.NoColumn { name } => name, Error.BadLogo => "logo" }
+    let column = try { page_count(t, Options { signed: ["nope"] })?; "" } catch { Error.NoColumn { name } => name, _ => "other" }
     assert column == "nope"
-    let logo = try { page_count(t, Options { logo: [1u8, 2u8, 3u8] })?; "" } catch { Error.NoColumn { name } => name, Error.BadLogo => "logo" }
+    let logo = try { page_count(t, Options { logo: [1u8, 2u8, 3u8] })?; "" } catch { Error.BadLogo => "logo", _ => "other" }
     assert logo == "logo"
 }
 
@@ -214,4 +214,81 @@ test "a mistake late in a big file keeps its line number" {
         let at = try { read_parts(text.view_of(), 7)?; 0u64 } catch { csv.Error.UnclosedQuote { line, .. } => line, _ => 1u64 }
         assert at == 51
     }
+}
+
+test "a tall first row starts under the title, not on the next page" {
+    for count in [64u64, 200u64] {
+        let csv = std.bytes.Bytes.new()
+        csv.push_str("note\n\"")
+        for i in 0u64..count {
+            csv.push_u64(i)
+            csv.push_byte(10u8)
+        }
+        csv.push_str("\"\n")
+        let t = read_csv(csv.view_of())?
+        let l = plan(t, Options { title: "T" })?
+        let cell = t.cell(1, 0)
+        let spans: Vec<Span> = []
+        wrap(t.text.view_of()[cell.a..cell.b], HELVETICA, l.room(0), mut spans)
+        let next = 0u64
+        for p in l.pages {
+            assert p.b == p.a + 1
+            let s = l.slices[p.a]
+            assert s.from == next
+            if s.from > 0 { assert l.resume[s.resume] == spans[s.from].a }
+            next = s.to
+        }
+        assert next == count + 1
+    }
+}
+
+test "non-breaking spaces in Windows figures are plain spaces" {
+    let t = read_csv([110u8, 10u8, '1', 160u8, '2', '3', '4', 10u8])?
+    assert t.stats[0].figures
+    let l = plan(t, Options {})?
+    assert l.right[0]
+}
+
+test "names the fonts can't show only match themselves" {
+    let t = read_csv(std.bytes.of_str("漢字,東京,??\n漢,京,?\n京,漢,?\n"))?
+    assert find_column(t, "漢字")? == 0
+    assert find_column(t, "東京")? == 1
+    assert find_column(t, "??")? == 2
+    let missing = try { find_column(t, "大阪")?; false } catch { _ => true }
+    assert missing
+    let l = plan(t, Options { badges: [Badges { column: "漢字", colors: [("漢", RED), ("京", GREEN)] }] })?
+    let .Some(a) = l.badge(t, 0, t.cell(1, 0)) else { assert false; return }
+    let .Some(b) = l.badge(t, 0, t.cell(2, 0)) else { assert false; return }
+    assert a.0 == RED
+    assert b.0 == GREEN.readable()
+}
+
+test "lost characters in the title count too" {
+    let t = read_csv(std.bytes.of_str("漢\n1\n"))?
+    assert lost_characters(t, "Ñ 漢字") == 3
+}
+
+test "blank lines before the header don't hide the delimiter" {
+    assert sniff_delimiter(std.bytes.of_str("\n\r\na;b;c\n1;2;3")) == ';'
+    assert sniff_delimiter(std.bytes.of_str("\u{feff}\na;b\n")) == ';'
+}
+
+test "a badge column is only as wide as its longest line" {
+    let t = read_csv(std.bytes.of_str("s,t\n\"word\nword\nword\nword\nword\nword\",x\nword,y\n"))?
+    let one = read_csv(std.bytes.of_str("s,t\nword,x\nword,y\n"))?
+    let a = plan(t, Options { badges: [Badges { column: "s" }] })?
+    let b = plan(one, Options { badges: [Badges { column: "s" }] })?
+    assert a.x == b.x
+}
+
+test "too many columns is an error, and narrow ones still fit" {
+    let wide = std.bytes.Bytes.new()
+    let thin = std.bytes.Bytes.new()
+    for i in 0u64..70u64 {
+        wide.push_str(if i == 0 { "value" } else { ",value" })
+        if i < 30 { thin.push_str(if i == 0 { "1" } else { ",1" }) }
+    }
+    let refused = try { page_count(read_csv(wide.view_of())?, Options {})?; false } catch { Error.TooManyColumns => true, _ => false }
+    assert refused
+    assert page_count(read_csv(thin.view_of())?, Options {})? == 1
 }

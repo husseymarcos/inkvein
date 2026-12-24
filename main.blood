@@ -98,8 +98,8 @@ pub fn main() -> u8 {
             save(output, render(t, opts)?)?
             let rows = t.rows()
             std.sys.Stdio.eprintln("$rows rows -> $output")
-            if t.lost > 0 {
-                let lost = t.lost
+            let lost = lost_characters(t, opts.title)
+            if lost > 0 {
                 std.sys.Stdio.eprintln("warning: $lost characters are not in the built-in fonts and were printed as ?")
             }
             0u8
@@ -115,6 +115,11 @@ pub fn main() -> u8 {
             }
             Error.BadLogo => {
                 std.sys.Stdio.eprintln("inkvein: $logo is not an image it can read")
+                1u8
+            }
+            Error.TooManyColumns => {
+                let hint = if opts.landscape { "; try fewer columns" } else { "; try --landscape or fewer columns" }
+                std.sys.Stdio.eprintln("inkvein: $input has too many columns to fit on a page$hint")
                 1u8
             }
             csv.Error.UnclosedQuote { line, .. } | csv.Error.BareQuote { line, .. } | csv.Error.TrailingAfterQuote { line, .. } | csv.Error.FieldTooLarge { line, .. } | csv.Error.TooManyFields { line, .. } => {

@@ -171,7 +171,7 @@ fn draw_pills(mut o: std.bytes.Bytes, t: Table, l: Layout, row: u64, top: i64) {
     for c in 0u64..t.starts[row + 1] - t.starts[row] {
         if !(l.looks[c] is .Badge { .. }) { continue }
         let cell = t.cell(row, c)
-        if l.badge(c, t.text.view_of()[cell.a..cell.b]) is .Some(b) {
+        if l.badge(t, c, cell) is .Some(b) {
             pill(mut o, l.x[c] + PAD_X, top - PAD_Y - SIZE - (BADGE_H - BADGE_SIZE * 7 / 10) / 2, b.1, b.0.tint(13))
         }
     }
@@ -187,7 +187,7 @@ fn draw_row(mut o: std.bytes.Bytes, mut pen: Pen, t: Table, l: Layout, s: Slice,
         let at = if s.from == 0 { 0u64 } else { l.resume[s.resume + c] }
         if at == ENDED { continue }
         if s.row > 0 && s.from == 0 {
-            if l.badge(c, bytes) is .Some(b) {
+            if l.badge(t, c, cell) is .Some(b) {
                 fill(mut o, b.0)
                 o.push_str("/B 7.5 Tf ")
                 show(mut o, mut pen, bytes, l.x[c] + PAD_X + BADGE_PAD, top - PAD_Y - SIZE)

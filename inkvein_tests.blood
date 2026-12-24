@@ -107,6 +107,8 @@ test "figures take the color of their sign" {
     assert sign_color(std.bytes.of_str("-$ 10")) == .Some(RED)
     assert sign_color(std.bytes.of_str("0,00%")) == .None
     assert sign_color(std.bytes.of_str("n/a")) == .None
+    assert sign_color(std.bytes.of_str("2024-01-05")) == .None
+    assert sign_color(std.bytes.of_str("10-")) == .Some(RED)
 }
 
 test "chosen badge colors win and the rest get their own" {

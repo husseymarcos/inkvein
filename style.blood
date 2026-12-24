@@ -81,6 +81,8 @@ pub enum Error {
     NoColumn { name: str }
     /// The logo is not an image Inkvein can read.
     BadLogo
+    /// Some column would be too narrow for more than a letter per line.
+    TooManyColumns
 }
 
 /// How a column's body cells are drawn.
@@ -88,16 +90,31 @@ enum Look {
     Plain
     /// Green above zero, red below.
     Signed
-    Badge { names: Vec<Vec<u8>>, colors: Vec<Color> }
+    Badge { names: Vec<Name>, colors: Vec<Color> }
 }
 
 /// Values past this many share one color, so a column of unique values stays fast.
 const MAX_BADGE_COLORS: u64 = 64
 
-fn win(text: str) -> Vec<u8> {
+/// A name given in the options, to look for in the table.
+struct Name {
+    /// As it prints.
+    text: Vec<u8>
+    /// As it was given, when some of it prints as `?`; otherwise empty.
+    raw: Vec<u8>
+}
+
+fn name_of(text: str) -> Name {
     let out = std.bytes.Bytes.new()
-    let _ = push_win_ansi(mut out, std.bytes.of_str(text), true)
-    std.bytes.Bytes.into_vec(move out)
+    let src: [u8] = std.bytes.of_str(text)
+    let lost = push_win_ansi(mut out, src, true)
+    Name { text: std.bytes.Bytes.into_vec(move out), raw: if lost > 0 { src.to_vec() } else { [] } }
+}
+
+/// Characters of the table and title that print as `?`.
+pub fn lost_characters(t: Table, title: str) -> u64 {
+    let out = std.bytes.Bytes.new()
+    t.lost + push_win_ansi(mut out, std.bytes.of_str(title), true)
 }
 
 fn same(a: [u8], b: [u8]) -> bool {
@@ -107,11 +124,10 @@ fn same(a: [u8], b: [u8]) -> bool {
 }
 
 fn find_column(t: Table, name: str) -> u64 fails { Error } {
-    let want = win(name)
+    let want = name_of(name)
     if t.starts.len() > 1 {
         for c in 0u64..t.starts[1] {
-            let cell = t.cell(0, c)
-            if same(t.text.view_of()[cell.a..cell.b], want) { return c }
+            if t.says(t.cell(0, c), want) { return c }
         }
     }
     fail Error.NoColumn { name: name.clone() }
@@ -127,10 +143,10 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
     let palette = [BLUE, PURPLE, TEAL, AMBER, PINK, GREEN, GRAY]
     for b in opts.badges {
         let c = find_column(t, b.column)?
-        let names: Vec<Vec<u8>> = []
+        let names: Vec<Name> = []
         let colors: Vec<Color> = []
         for pair in b.colors {
-            names.push(win(pair.0))
+            names.push(name_of(pair.0))
             colors.push(pair.1.readable())
         }
         let next = 0u64
@@ -138,11 +154,10 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
             if names.len() >= MAX_BADGE_COLORS { break }
             let cell = t.cell(r, c)
             if cell.a == cell.b { continue }
-            let text = t.text.view_of()[cell.a..cell.b]
             let known = false
-            for n in names { if same(n, text) { known = true; break } }
+            for n in names { if t.says(cell, n) { known = true; break } }
             if known { continue }
-            names.push(text.to_vec())
+            names.push(t.name(cell))
             colors.push(palette[next % palette.len()])
             next = next + 1
         }

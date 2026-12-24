@@ -32,10 +32,10 @@ pub fn push_win_ansi(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
 }
 
 priv fn push_char(mut out: std.bytes.Bytes, b: u8) {
-    if b >= 32u8 && b != 127u8 || b == 10u8 {
-        out.push_byte(b)
-    } else if b == 9u8 {
+    if b == 9u8 || b == 160u8 {
         out.push_byte(32u8)
+    } else if b >= 32u8 && b != 127u8 || b == 10u8 {
+        out.push_byte(b)
     }
 }
 

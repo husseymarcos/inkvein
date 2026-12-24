@@ -85,6 +85,7 @@ aren't drawn identically. With a logo, badges and signed figures, Inkvein took 0
 
 - Text uses the PDF's built-in Helvetica, which covers Western European languages. Other
   characters print as `?`, and the command tells you how many.
+- A file with too many columns to print readably is refused.
 - One table per file, on A4. No custom fonts yet.
 - Blood is in early pre-alpha, so expect this to need updates as the language changes.
 

@@ -17,7 +17,12 @@ pub struct Table {
     stats: Vec<Stat>
     /// Characters the built-in fonts can't show, printed as `?`.
     pub lost: u64
+    /// The original text of cells that lost characters, by where they start.
+    raws: Vec<Raw>
 }
+
+/// A cell's text as it was in the file.
+struct Raw { a: u64, text: Vec<u8> }
 
 /// What `plan` needs to know about a column, gathered while reading it.
 @derive(Copy)
@@ -41,17 +46,43 @@ fn Table.cell(t: Table, row: u64, col: u64) -> Cell {
     if at < t.starts[row + 1] { t.cells[at] } else { Cell { a: 0, b: 0, width: 0 } }
 }
 
-/// Picks `,`, `;` or tab: whichever the first line has most of. Excel writes
+/// Whether the cell says `name`. Characters that print as `?` still count as
+/// different from each other.
+fn Table.says(t: Table, cell: Cell, name: Name) -> bool {
+    if !same(t.text.view_of()[cell.a..cell.b], name.text) { return false }
+    let low = 0u64
+    let high = t.raws.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if t.raws[mid].a < cell.a { low = mid + 1 } else { high = mid }
+    }
+    if cell.a < cell.b && low < t.raws.len() && t.raws[low].a == cell.a { return same(t.raws[low].text, name.raw) }
+    name.raw.len() == 0
+}
+
+/// The name that `says` finds in this cell.
+fn Table.name(t: Table, cell: Cell) -> Name {
+    let raw: Vec<u8> = []
+    for r in t.raws { if r.a == cell.a { raw = r.text.clone(); break } }
+    Name { text: t.text.view_of()[cell.a..cell.b].to_vec(), raw: move raw }
+}
+
+/// Picks `,`, `;` or tab: whichever the first line with text has most of. Excel writes
 /// `;` wherever the comma is the decimal mark.
 pub fn sniff_delimiter(data: [u8]) -> u8 {
     let comma = 0u64
     let semi = 0u64
     let tab = 0u64
     let quoted = false
-    for c in data {
-        if c == '"' { quoted = !quoted }
+    let blank = true
+    for c in data[csv.bom_len(data)..data.len()] {
+        if c == '"' { quoted = !quoted; blank = false }
         if quoted { continue }
-        if c == 10u8 { break }
+        if c == 10u8 {
+            if blank { continue }
+            break
+        }
+        if c != 13u8 { blank = false }
         if c == ',' { comma = comma + 1 }
         if c == ';' { semi = semi + 1 }
         if c == 9u8 { tab = tab + 1 }
@@ -104,7 +135,7 @@ fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { 
         bytes = bytes + t.text.len()
         cells = cells + t.cells.len()
     }
-    let out = Table { text: std.bytes.Bytes.with_capacity(bytes), cells: Vec.with_capacity(cells), starts: [0u64], cols: 0, stats: [], lost: 0 }
+    let out = Table { text: std.bytes.Bytes.with_capacity(bytes), cells: Vec.with_capacity(cells), starts: [0u64], cols: 0, stats: [], lost: 0, raws: [] }
     for p in parts {
         let .Some(t) = p else { continue }
         // Only blank lines so far: the header is in a later part.
@@ -113,6 +144,7 @@ fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { 
         let first = out.cells.len()
         out.text.push_bytes(t.text.view_of())
         for c in t.cells { out.cells.push(Cell { a: c.a + shift, b: c.b + shift, width: c.width }) }
+        for r in t.raws { out.raws.push(Raw { a: r.a + shift, text: r.text.clone() }) }
         for i in 1u64..t.starts.len() { out.starts.push(t.starts[i] + first) }
         for i in 0u64..t.stats.len() {
             let s = t.stats[i]
@@ -134,6 +166,7 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
     let starts: Vec<u64> = [0u64]
     let stats: Vec<Stat> = []
     let lost = 0u64
+    let raws: Vec<Raw> = []
     let cur = csv.Cursor.new(at, 1)
     let rec = csv.OwnedRecord.new()
     while cur.next_record(data, opts, mut rec)? is .Some(row) {
@@ -148,7 +181,9 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
             if width >= 0 {
                 text.push_bytes(field)
             } else {
-                lost = lost + push_win_ansi(mut text, field, utf8)
+                let missing = push_win_ansi(mut text, field, utf8)
+                if missing > 0 { raws.push(Raw { a: a, text: field.to_vec() }) }
+                lost = lost + missing
                 width = 0
                 for c in text.view_of()[a..text.len()] {
                     if c == 10u8 { width = MULTILINE } else { width = width + font[c.to_u64()] }
@@ -168,5 +203,5 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
         starts.push(cells.len())
     }
     let cols = stats.len()
-    Table { text: move text, cells: move cells, starts: move starts, cols: cols, stats: move stats, lost: lost }
+    Table { text: move text, cells: move cells, starts: move starts, cols: cols, stats: move stats, lost: lost, raws: move raws }
 }

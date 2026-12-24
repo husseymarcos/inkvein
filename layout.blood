@@ -81,7 +81,7 @@ struct Layout {
 /// The color and width of a cell's pill, when it is a badge that fits its column.
 fn Layout.badge(l: Layout, t: Table, col: u64, cell: Cell) -> Option<(Color, i64)> {
     if l.looks[col] is .Badge { names, colors } {
-        if cell.a == cell.b || cell.width >= MULTILINE { return .None }
+        if cell.is_empty() || cell.is_broken() { return .None }
         let w = badge_width(t.printed(cell))
         if w > l.x[col + 1] - l.x[col] - 2 * PAD_X { return .None }
         for i in 0u64..names.len() { if t.says(cell, names[i]) { return .Some((colors[i], w)) } }
@@ -120,39 +120,34 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
     out
 }
 
+/// Length to leave for a line this wide. Lengths are rounded down, so a little
+/// more than it measures.
+fn line_room(em: i64) -> i64 { if em < 0 { 0 } else { BODY.length(em) + 10 } }
+
+/// Length to leave for the pills of a badge column and for its other cells.
+fn badge_column(t: Table, col: u64) -> i64 {
+    let header = t.header()
+    let widest: i64 = if col < header.len() && !header[col].is_empty() { line_room(t.longest_line(header[col])) } else { 0 }
+    for r in 0u64..t.rows() {
+        let row = t.row(r)
+        if col >= row.len() || row[col].is_empty() { continue }
+        let w = if row[col].is_broken() { line_room(t.longest_line(row[col])) } else { badge_width(t.printed(row[col])) }
+        if w > widest { widest = w }
+    }
+    widest
+}
+
 fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     let looks = looks(t, opts)?
     let (width, height): (i64, i64) = if opts.landscape { (84200, 59500) } else { (59500, 84200) }
-    let records = t.starts.len() - 1
     let need: Vec<i64> = []
     let right: Vec<bool> = []
     let spans: Vec<Span> = []
-    for c in 0u64..t.cols {
-        let stat = t.stats[c]
-        let widest: i64 = if stat.thin < 0 { 0 } else { BODY.length(stat.thin) + 10 }
+    for c in 0u64..t.columns.len() {
+        let column = t.columns[c]
         let pills = looks[c] is .Badge { .. }
-        if pills || stat.broken {
-            widest = 0
-            for r in 0u64..records {
-                let cell = t.cell(r, c)
-                if cell.a == cell.b { continue }
-                let text = t.printed(cell)
-                let w = cell.width
-                if w >= MULTILINE {
-                    w = 0
-                    HEADER.wrap(text, MULTILINE, 0, ALL_LINES, mut spans)
-                    for s in spans {
-                        let lw = HEADER.width(text.line(s))
-                        if lw > w { w = lw }
-                    }
-                }
-                w = BODY.length(w) + 10
-                if r > 0 && pills && cell.width < MULTILINE { w = badge_width(text) }
-                if w > widest { widest = w }
-            }
-        }
-        need.push(widest + 2 * PAD_X)
-        right.push(stat.any && stat.figures && !pills)
+        need.push((if pills { badge_column(t, c) } else { line_room(column.widest) }) + 2 * PAD_X)
+        right.push(column.is_figures() && !pills)
     }
     let x: Vec<i64> = [MARGIN]
     let at = MARGIN
@@ -161,7 +156,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
         x.push(at)
     }
     // Under an em of room, a squeezed column fits about one letter per line.
-    for c in 0u64..t.cols {
+    for c in 0u64..t.columns.len() {
         let w = x[c + 1] - x[c]
         if w < need[c] && BODY.em(w - 2 * PAD_X) < 1000 { fail Error.TooManyColumns }
     }
@@ -189,28 +184,26 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     if logo_h > head { head = logo_h }
     if head > 0 { head = head + HEAD_GAP }
 
-    let rooms = [BODY.em(x[c + 1] - x[c] - 2 * PAD_X) for c in 0u64..t.cols]
+    let rooms = [BODY.em(x[c + 1] - x[c] - 2 * PAD_X) for c in 0u64..t.columns.len()]
     // The only columns with cells that can take more than one line.
-    let tight = [c for c in 0u64..t.cols if t.stats[c].broken || t.stats[c].thin > rooms[c]]
+    let tight = [c for c in 0u64..t.columns.len() if t.columns[c].broken || t.columns[c].widest > rooms[c]]
     let l = Layout {
         width: width, height: height, x: move x, rooms: move rooms, right: move right, looks: move looks, accent: opts.accent, title: move title, title_lines: move title_lines,
         logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], resume: [], pages: [],
     }
-    if records > 0 {
-        l.header_lines = least(lines_of(t, l, 0, tight, mut spans), MAX_HEADER_LINES)
-    }
+    l.header_lines = least(lines_of(t, l, t.header(), true, tight, mut spans), MAX_HEADER_LINES)
 
     let full = height - 2 * MARGIN - FOOTER - row_height(l.header_lines)
     let most = ((full - 2 * PAD_Y) / LINE).to_u64()
     let left = full - l.head
     let first = 0u64
-    for r in 1u64..records {
-        let lines = lines_of(t, l, r, tight, mut spans)
+    for r in 0u64..t.rows() {
+        let lines = lines_of(t, l, t.row(r), false, tight, mut spans)
         let from = 0u64
         let resume = l.resume.len()
         // Only the first page can be empty here, with less room than the others.
         let start = if l.slices.len() == 0 { least(most, ((left - 2 * PAD_Y) / LINE).to_u64()) } else { most }
-        if lines > start { push_resume(t, mut l, r, lines, start, most, mut spans) }
+        if lines > start { push_resume(t, mut l, t.row(r), lines, start, most, mut spans) }
         let part = 0u64
         while from < lines {
             let to = least(lines, start + part * most)
@@ -220,7 +213,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
                 first = l.slices.len()
                 left = full
             }
-            l.slices.push(Slice { row: r, from: from, to: to, resume: resume + part * t.cols })
+            l.slices.push(Slice { row: r, from: from, to: to, resume: resume + part * t.columns.len() })
             part = part + 1
             left = left - h
             from = to
@@ -231,34 +224,32 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
 }
 
 /// Whether a cell takes more than one line, or might.
-fn Layout.wraps(l: Layout, t: Table, row: u64, col: u64, cell: Cell) -> bool {
-    cell.width > l.rooms[col] && !(row > 0 && l.badge(t, col, cell) is .Some(_))
+fn Layout.wraps(l: Layout, t: Table, header: bool, col: u64, cell: Cell) -> bool {
+    !cell.fits(l.rooms[col]) && (header || l.badge(t, col, cell) is .None)
 }
 
-fn lines_of(t: Table, l: Layout, row: u64, tight: [u64], mut spans: Vec<Span>) -> u64 {
+fn lines_of(t: Table, l: Layout, cells: [Cell], header: bool, tight: [u64], mut spans: Vec<Span>) -> u64 {
     let lines = 1u64
-    let style = if row == 0 { HEADER } else { BODY }
+    let style = if header { HEADER } else { BODY }
     for c in tight {
-        let cell = t.cell(row, c)
-        if !l.wraps(t, row, c, cell) { continue }
-        style.wrap(t.printed(cell), l.rooms[c], 0, ALL_LINES, mut spans)
+        if c >= cells.len() || !l.wraps(t, header, c, cells[c]) { continue }
+        style.wrap(t.printed(cells[c]), l.rooms[c], 0, ALL_LINES, mut spans)
         if spans.len() > lines { lines = spans.len() }
     }
     lines
 }
 
 /// Notes where every cell of a cut row continues, for each of its slices.
-fn push_resume(t: Table, mut l: Layout, row: u64, lines: u64, start: u64, most: u64, mut spans: Vec<Span>) {
+fn push_resume(t: Table, mut l: Layout, cells: [Cell], lines: u64, start: u64, most: u64, mut spans: Vec<Span>) {
     let base = l.resume.len()
     let slices = 1 + (lines - start + most - 1) / most
-    for _ in 0u64..slices * t.cols { l.resume.push(ENDED) }
-    for c in 0u64..t.starts[row + 1] - t.starts[row] {
-        let cell = t.cell(row, c)
-        if !l.wraps(t, row, c, cell) { continue }
-        BODY.wrap(t.printed(cell), l.rooms[c], 0, ALL_LINES, mut spans)
+    for _ in 0u64..slices * t.columns.len() { l.resume.push(ENDED) }
+    for c in 0u64..cells.len() {
+        if !l.wraps(t, false, c, cells[c]) { continue }
+        BODY.wrap(t.printed(cells[c]), l.rooms[c], 0, ALL_LINES, mut spans)
         let k = 1u64
         while start + (k - 1) * most < spans.len() {
-            l.resume[base + k * t.cols + c] = spans[start + (k - 1) * most].a
+            l.resume[base + k * t.columns.len() + c] = spans[start + (k - 1) * most].a
             k = k + 1
         }
     }
@@ -302,42 +293,40 @@ fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
     let pills: Vec<Pill> = []
     let header: Vec<PlacedLine> = []
     let h = row_height(l.header_lines)
-    if t.starts.len() > 1 {
-        place_slice(t, l, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, mut header, mut pills, mut spans)
-    }
+    place_slice(t, l, t.header(), true, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, mut header, mut pills, mut spans)
     let bar = Stripe { y: top - h, h: h }
     let lines: Vec<PlacedLine> = []
     let stripes: Vec<Stripe> = []
     let y = top - h
     for s in l.slices.view_of()[l.pages[k].a..l.pages[k].b] {
         let h = row_height(s.to - s.from)
-        if s.row % 2 == 0 { stripes.push(Stripe { y: y - h, h: h }) }
-        place_slice(t, l, s, y, mut lines, mut pills, mut spans)
+        if s.row % 2 == 1 { stripes.push(Stripe { y: y - h, h: h }) }
+        place_slice(t, l, t.row(s.row), false, s, y, mut lines, mut pills, mut spans)
         y = y - h
     }
     PlacedPage { title: move title, bar: bar, header: move header, stripes: move stripes, pills: move pills, lines: move lines }
 }
 
-fn place_slice(t: Table, l: Layout, s: Slice, top: i64, mut out: Vec<PlacedLine>, mut pills: Vec<Pill>, mut spans: Vec<Span>) {
-    let style = if s.row == 0 { HEADER } else { BODY }
-    let ink = if s.row == 0 { l.accent.on() } else { INK }
+fn place_slice(t: Table, l: Layout, cells: [Cell], header: bool, s: Slice, top: i64, mut out: Vec<PlacedLine>, mut pills: Vec<Pill>, mut spans: Vec<Span>) {
+    let style = if header { HEADER } else { BODY }
+    let ink = if header { l.accent.on() } else { INK }
     let base = top - PAD_Y - style.size
-    for c in 0u64..t.starts[s.row + 1] - t.starts[s.row] {
-        let cell = t.cell(s.row, c)
-        if cell.a == cell.b { continue }
+    for c in 0u64..cells.len() {
+        let cell = cells[c]
+        if cell.is_empty() { continue }
         let at = if s.from == 0 { 0u64 } else { l.resume[s.resume + c] }
         if at == ENDED { continue }
         let text = t.printed(cell)
-        if s.row > 0 && s.from == 0 {
+        if !header && s.from == 0 {
             if l.badge(t, c, cell) is .Some(b) {
                 pills.push(Pill { x: l.x[c] + PAD_X, y: base - (BADGE_H - BADGE.size * 7 / 10) / 2, w: b.1, color: b.0.tint(13) })
                 out.push(PlacedLine { text: text, x: l.x[c] + PAD_X + BADGE_PAD, y: base, style: BADGE, color: b.0 })
                 continue
             }
         }
-        if cell.width <= l.rooms[c] {
+        if cell.fits(l.rooms[c]) {
             let color = ink
-            if s.row > 0 && l.looks[c] is .Signed { color = sign_color(text) ?? ink }
+            if !header && l.looks[c] is .Signed { color = sign_color(text) ?? ink }
             out.push(PlacedLine { text: text, x: l.start(c, style.length(cell.width)), y: base, style: style, color: color })
             continue
         }

@@ -140,6 +140,19 @@ fn TextStyle.wrap(s: TextStyle, t: Printed, max: i64, at: u64, limit: u64, mut o
     if s.bold { wrap_part(t.bytes, HELVETICA_BOLD, max, at, limit, mut out) } else { wrap_part(t.bytes, HELVETICA, max, at, limit, mut out) }
 }
 
+/// The width of the longest line, breaking only where `t` does.
+fn TextStyle.longest_line(s: TextStyle, t: Printed) -> i64 {
+    let longest: i64 = 0
+    let a = 0u64
+    for i in 0u64..t.bytes.len() + 1 {
+        if i < t.bytes.len() && t.bytes[i] != 10u8 { continue }
+        let w = s.width(t.line(Span { a: a, b: i }))
+        if w > longest { longest = w }
+        a = i + 1
+    }
+    longest
+}
+
 /// The width of text with a line break of its own.
 const MULTILINE: i64 = 1_000_000_000
 

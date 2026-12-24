@@ -11,8 +11,7 @@ pub struct Table {
     cells: Vec<Cell>
     /// Where each record starts in `cells`, plus one final end.
     starts: Vec<u64>
-    cols: u64
-    stats: Vec<Stat>
+    columns: Vec<Column>
     /// Lost characters.
     lost: u64
     /// The original text of cells that lost characters, by where they start.
@@ -22,11 +21,12 @@ pub struct Table {
 /// A cell's text as it was in the file.
 struct Raw { a: u64, text: Vec<u8> }
 
-/// What `plan` needs to know about a column, gathered while reading it.
-@derive(Copy)
-struct Stat {
-    /// Widest single-line cell, header included, or -1.
-    thin: i64
+/// What is known about a column, gathered while reading it.
+@derive(Copy, Eq)
+struct Column {
+    /// Longest line of any cell, header included, in 1/1000 em, or -1 when
+    /// they are all empty. Cells with line breaks are measured in bold.
+    widest: i64
     /// Some cell has a line break.
     broken: bool
     /// Body cells: whether there are any, and whether all are figures.
@@ -34,21 +34,41 @@ struct Stat {
     figures: bool
 }
 
-/// Body rows, without the header.
+fn Column.is_figures(c: Column) -> bool { c.any && c.figures }
+
+fn Cell.is_empty(c: Cell) -> bool { c.a == c.b }
+
+/// Whether the cell has a line break of its own.
+fn Cell.is_broken(c: Cell) -> bool { c.width >= MULTILINE }
+
+/// Whether the cell takes one line in a column with this much room.
+fn Cell.fits(c: Cell, room: i64) -> bool { c.width <= room }
+
+/// Rows, without the header.
 pub fn Table.rows(t: Table) -> u64 {
     if t.starts.len() < 2 { 0 } else { t.starts.len() - 2 }
 }
 
-fn Table.cell(t: Table, row: u64, col: u64) -> Cell {
-    let at = t.starts[row] + col
-    if at < t.starts[row + 1] { t.cells[at] } else { Cell { a: 0, b: 0, width: 0 } }
+/// The header's cells. An empty file has none.
+fn Table.header(t: Table) -> [Cell] {
+    let end = if t.starts.len() < 2 { 0u64 } else { t.starts[1] }
+    t.cells.view_of()[0..end]
 }
+
+/// The cells of a row, counted from 0. There may be fewer than `columns`.
+fn Table.row(t: Table, row: u64) -> [Cell] { t.cells.view_of()[t.starts[row + 1]..t.starts[row + 2]] }
 
 /// Lost characters in the table and title: the PDF's fonts don't have them, so
 /// they print as `?`.
 pub fn lost_characters(t: Table, title: str) -> u64 { t.lost + Name.of(title).lost }
 
 fn Table.printed(t: Table, cell: Cell) -> Printed { Printed { bytes: t.text.view_of()[cell.a..cell.b] } }
+
+/// Width of the cell's longest line, breaking only where the text does.
+/// Cells with line breaks are measured in bold.
+fn Table.longest_line(t: Table, cell: Cell) -> i64 {
+    if cell.is_broken() { HEADER.longest_line(t.printed(cell)) } else { cell.width }
+}
 
 /// Whether the cell says `name`. Characters that print as `?` still count as
 /// different from each other.
@@ -67,7 +87,7 @@ fn Table.says(t: Table, cell: Cell, name: Name) -> bool {
 /// The name that `says` finds in this cell.
 fn Table.name(t: Table, cell: Cell) -> Name {
     let raw: Vec<u8> = []
-    for r in t.raws { if r.a == cell.a { raw = r.text.clone(); break } }
+    for r in t.raws { if r.a == cell.a && !cell.is_empty() { raw = r.text.clone(); break } }
     Name { text: t.printed(cell).bytes.to_vec(), raw: move raw, lost: 0 }
 }
 
@@ -128,7 +148,7 @@ fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { 
         bytes = bytes + t.text.len()
         cells = cells + t.cells.len()
     }
-    let out = Table { text: std.bytes.Bytes.with_capacity(bytes), cells: Vec.with_capacity(cells), starts: [0u64], cols: 0, stats: [], lost: 0, raws: [] }
+    let out = Table { text: std.bytes.Bytes.with_capacity(bytes), cells: Vec.with_capacity(cells), starts: [0u64], columns: [], lost: 0, raws: [] }
     for p in parts {
         let .Some(t) = p else { continue }
         // Only blank lines so far: the header is in a later part.
@@ -139,13 +159,12 @@ fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { 
         for c in t.cells { out.cells.push(Cell { a: c.a + shift, b: c.b + shift, width: c.width }) }
         for r in t.raws { out.raws.push(Raw { a: r.a + shift, text: r.text.clone() }) }
         for i in 1u64..t.starts.len() { out.starts.push(t.starts[i] + first) }
-        for i in 0u64..t.stats.len() {
-            let s = t.stats[i]
-            if i == out.stats.len() { out.stats.push(s); continue }
-            let o = out.stats[i]
-            out.stats[i] = Stat { thin: if s.thin > o.thin { s.thin } else { o.thin }, broken: s.broken || o.broken, any: s.any || o.any, figures: s.figures && o.figures }
+        for i in 0u64..t.columns.len() {
+            let s = t.columns[i]
+            if i == out.columns.len() { out.columns.push(s); continue }
+            let o = out.columns[i]
+            out.columns[i] = Column { widest: if s.widest > o.widest { s.widest } else { o.widest }, broken: s.broken || o.broken, any: s.any || o.any, figures: s.figures && o.figures }
         }
-        if t.cols > out.cols { out.cols = t.cols }
         out.lost = out.lost + t.lost
     }
     out
@@ -157,7 +176,7 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
     let text = std.bytes.Bytes.with_capacity(data.len() - at)
     let cells: Vec<Cell> = []
     let starts: Vec<u64> = [0u64]
-    let stats: Vec<Stat> = []
+    let columns: Vec<Column> = []
     let lost = 0u64
     let raws: Vec<Raw> = []
     let cur = csv.Cursor.new(at, 1)
@@ -166,7 +185,7 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
         if row.fields == 0 { continue }
         let header = headed && starts.len() == 1
         let style = if header { HEADER } else { BODY }
-        while stats.len() < rec.len() { stats.push(Stat { thin: -1, broken: false, any: false, figures: true }) }
+        while columns.len() < rec.len() { columns.push(Column { widest: -1, broken: false, any: false, figures: true }) }
         for i in 0u64..rec.len() {
             let a = text.len()
             let field = rec.field(i)
@@ -177,17 +196,21 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
             let b = text.len()
             cells.push(Cell { a: a, b: b, width: width })
             if a == b { continue }
-            let s = stats[i]
-            if width >= MULTILINE { s.broken = true } else if width > s.thin { s.thin = width }
+            let s = columns[i]
+            let shown = Printed { bytes: text.view_of()[a..b] }
+            let line = width
+            if width >= MULTILINE {
+                s.broken = true
+                line = HEADER.longest_line(shown)
+            }
+            if line > s.widest { s.widest = line }
             if !header {
                 s.any = true
-                let shown = Printed { bytes: text.view_of()[a..b] }
                 if s.figures && !shown.is_figure() { s.figures = false }
             }
-            stats[i] = s
+            columns[i] = s
         }
         starts.push(cells.len())
     }
-    let cols = stats.len()
-    Table { text: move text, cells: move cells, starts: move starts, cols: cols, stats: move stats, lost: lost, raws: move raws }
+    Table { text: move text, cells: move cells, starts: move starts, columns: move columns, lost: lost, raws: move raws }
 }

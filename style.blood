@@ -98,17 +98,14 @@ const MAX_BADGE_COLORS: u64 = 64
 
 fn find_column(t: Table, name: str) -> u64 fails { Error } {
     let want = Name.of(name)
-    if t.starts.len() > 1 {
-        for c in 0u64..t.starts[1] {
-            if t.says(t.cell(0, c), want) { return c }
-        }
-    }
+    let header = t.header()
+    for c in 0u64..header.len() { if t.says(header[c], want) { return c } }
     fail Error.NoColumn { name: name.clone() }
 }
 
 fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
     let out: Vec<Look> = []
-    for _ in 0u64..t.cols { out.push(.Plain) }
+    for _ in t.columns { out.push(.Plain) }
     for name in opts.signed {
         let c = find_column(t, name)?
         out[c] = Look.Signed
@@ -123,10 +120,11 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
             colors.push(pair.1.readable())
         }
         let next = 0u64
-        for r in 1u64..t.starts.len() - 1 {
+        for r in 0u64..t.rows() {
             if names.len() >= MAX_BADGE_COLORS { break }
-            let cell = t.cell(r, c)
-            if cell.a == cell.b { continue }
+            let row = t.row(r)
+            if c >= row.len() || row[c].is_empty() { continue }
+            let cell = row[c]
             let known = false
             for n in names { if t.says(cell, n) { known = true; break } }
             if known { continue }

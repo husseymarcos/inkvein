@@ -73,12 +73,13 @@ Whole command, from reading the file to writing the PDF, with an 8-column table:
 
 | Rows | Chrome, HTML to PDF | Hand-written Node script | Inkvein |
 |---|---|---|---|
-| 5,000 | 10.9 s, 336 MB | 0.5–0.6 s, 119 MB | **0.04–0.05 s, 8 MB** |
-| 100,000 | not run | 7.6–8.6 s, 886 MB | **0.5–0.6 s, 78 MB** |
+| 5,000 | 10.9 s, 336 MB | 0.5–0.6 s, 119 MB | **0.02 s, 8 MB** |
+| 100,000 | not run | 7.6–8.6 s, 886 MB | **0.2–0.3 s, 70 MB** |
 
-Measured on a shared 4-core cloud server (Intel Skylake). Chrome ran once, the others three
-times. The tables hold the same data but aren't drawn identically. With a logo, badges and signed
-figures, Inkvein took 0.05–0.06 s and 0.7–1.3 s.
+Measured on a shared 4-core cloud server (Intel Skylake). Chrome ran once, the Node
+script three times and Inkvein 11 times. Inkvein was timed later, on a similar table. The PDFs
+aren't drawn identically. With a logo, badges and signed figures, Inkvein took 0.03–0.04 s and
+0.2–0.4 s.
 
 ## Limits
 

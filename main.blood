@@ -94,7 +94,7 @@ pub fn main() -> u8 {
                 std.sys.Fs.read(input)?
             }
             if !logo.is_empty() { opts.logo = std.sys.Fs.read(logo)? }
-            let t = read_csv(data)?
+            let t = read_csv_parallel(data)?
             save(output, render(t, opts)?)?
             let rows = t.rows()
             std.sys.Stdio.eprintln("$rows rows -> $output")

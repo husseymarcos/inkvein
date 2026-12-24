@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 /// One cell: its bytes in `Table.text`, and its width in 1/1000 em. `width`
 /// is `MULTILINE` when the text has a line break of its own.

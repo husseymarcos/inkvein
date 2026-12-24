@@ -1,6 +1,6 @@
 Package {
-    name: "bloodpress"
-    version: "0.1.0"
-    entry: "bloodpress.main"
+    name: "inkvein"
+    version: "0.2.0"
+    entry: "inkvein.main"
     deps: [Dep { name: "csv", source: .Blood }, Dep { name: "image", source: .Blood }]
 }

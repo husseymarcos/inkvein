@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 // Every length on the page is an integer: hundredths of a point.
 const MARGIN: i64 = 3600

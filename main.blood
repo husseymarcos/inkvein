@@ -1,6 +1,6 @@
-namespace bloodpress
+namespace inkvein
 
-const USAGE: str = "usage: bloodpress FILE.csv [options]     (FILE may be - to read standard input)
+const USAGE: str = "usage: inkvein FILE.csv [options]     (FILE may be - to read standard input)
 
   -o OUT.pdf        where to write it (default: FILE.csv.pdf)
   --title TEXT      title on the first page
@@ -54,13 +54,13 @@ pub fn main() -> u8 {
                     opts.signed.push(move v)
                 } else if a == "--color" {
                     let .Some(color) = Color.parse(v) else {
-                        std.sys.Stdio.eprintln("bloodpress: $v is not a color; try red or #c5203a")
+                        std.sys.Stdio.eprintln("inkvein: $v is not a color; try red or #c5203a")
                         return 2u8
                     }
                     opts.accent = color
                 } else {
                     let .Some(badge) = parse_badge(v) else {
-                        std.sys.Stdio.eprintln("bloodpress: can't read --badge $v; try Status:Active=green,Lost=red")
+                        std.sys.Stdio.eprintln("inkvein: can't read --badge $v; try Status:Active=green,Lost=red")
                         return 2u8
                     }
                     opts.badges.push(move badge)
@@ -99,19 +99,19 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { .. } => {
                 let also = if logo.is_empty() { "" } else { " or $logo" }
-                std.sys.Stdio.eprintln("bloodpress: could not read $input$also or write $output")
+                std.sys.Stdio.eprintln("inkvein: could not read $input$also or write $output")
                 1u8
             }
             Error.NoColumn { name } => {
-                std.sys.Stdio.eprintln("bloodpress: $input has no column named $name")
+                std.sys.Stdio.eprintln("inkvein: $input has no column named $name")
                 1u8
             }
             Error.BadLogo => {
-                std.sys.Stdio.eprintln("bloodpress: $logo is not an image it can read")
+                std.sys.Stdio.eprintln("inkvein: $logo is not an image it can read")
                 1u8
             }
             csv.Error.UnclosedQuote { line, .. } | csv.Error.BareQuote { line, .. } | csv.Error.TrailingAfterQuote { line, .. } | csv.Error.FieldTooLarge { line, .. } | csv.Error.TooManyFields { line, .. } => {
-                std.sys.Stdio.eprintln("bloodpress: $input has a mistake on line $line, such as a quote that is never closed")
+                std.sys.Stdio.eprintln("inkvein: $input has a mistake on line $line, such as a quote that is never closed")
                 1u8
             }
         }

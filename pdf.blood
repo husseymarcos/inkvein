@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 /// Renders the table as a finished PDF. Pages are drawn and compressed in
 /// parallel; the bytes are the same whatever the number of threads.
@@ -244,7 +244,7 @@ fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
     begin(mut o, mut at)
     o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>\nendobj\n")
     begin(mut o, mut at)
-    o.push_str("<</Producer(Bloodpress)")
+    o.push_str("<</Producer(Inkvein)")
     if !title.is_empty() {
         o.push_str("/Title<FEFF")
         push_utf16_hex(mut o, std.bytes.of_str(title))

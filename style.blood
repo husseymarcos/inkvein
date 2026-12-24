@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 @derive(Copy, Eq, Show)
 pub struct Color { pub r: u8, pub g: u8, pub b: u8 }
@@ -79,7 +79,7 @@ pub struct Badges {
 pub enum Error {
     /// `Options` names a column the file doesn't have.
     NoColumn { name: str }
-    /// The logo is not an image Bloodpress can read.
+    /// The logo is not an image Inkvein can read.
     BadLogo
 }
 

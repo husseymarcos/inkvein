@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 /// Appends `src` to `out` in WinAnsi, the encoding of the built-in PDF fonts,
 /// and returns how many characters had no equivalent and became `?`.

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="brand/logo.png" alt="Bloodpress: glossy white press rollers printing a sheet with red table rows" width="160" />
+  <img src="brand/logo.png" alt="Inkvein: glossy white press rollers printing a sheet with red table rows" width="160" />
 </p>
 
-<h1 align="center">Bloodpress</h1>
+<h1 align="center">Inkvein</h1>
 
 <p align="center">
   <strong>Turn a CSV into a good-looking PDF report, fast.</strong><br/>
@@ -12,7 +12,7 @@
 ![A sales report with a logo, a red header, green and red figures, and colored status badges](examples/sales.png)
 
 ```sh
-bloodpress examples/sales.csv -o sales.pdf \
+inkvein examples/sales.csv -o sales.pdf \
   --title "November sales" \
   --logo brand/logo.png \
   --color "#a80a22" \
@@ -20,7 +20,7 @@ bloodpress examples/sales.csv -o sales.pdf \
   --signed Change
 ```
 
-Bloodpress works out the rest from the data: column widths, right-aligned figures, text
+Inkvein works out the rest from the data: column widths, right-aligned figures, text
 wrapping, page breaks, repeated headers and page numbers. It reads UTF-8 and Windows CSV files
 separated by commas, semicolons or tabs.
 
@@ -29,9 +29,9 @@ separated by commas, semicolons or tabs.
 You need [Blood](https://blood-lang.org) 0.0.19.
 
 ```sh
-git clone https://github.com/husseymarcos/bloodpress
-cd bloodpress
-blood build bloodpress.main --release -o ./bloodpress
+git clone https://github.com/husseymarcos/inkvein
+cd inkvein
+blood build inkvein.main --release -o ./inkvein
 ```
 
 ## Options
@@ -53,14 +53,14 @@ standard input.
 ## As a library
 
 ```sh
-blood pkg add github:husseymarcos/bloodpress@v0.1.0 --caps .Scheduler
+blood pkg add github:husseymarcos/inkvein@v0.2.0 --caps .Scheduler
 ```
 
 ```blood
-let table = bloodpress.read_csv(data)?
-let pdf = bloodpress.render(table, bloodpress.Options {
+let table = inkvein.read_csv(data)?
+let pdf = inkvein.render(table, inkvein.Options {
     title: "November sales"
-    badges: [bloodpress.Badges { column: "Status" }]
+    badges: [inkvein.Badges { column: "Status" }]
 })?
 ```
 
@@ -71,14 +71,14 @@ let pdf = bloodpress.render(table, bloodpress.Options {
 
 Whole command, from reading the file to writing the PDF, with an 8-column table:
 
-| Rows | Chrome, HTML to PDF | Hand-written Node script | Bloodpress |
+| Rows | Chrome, HTML to PDF | Hand-written Node script | Inkvein |
 |---|---|---|---|
 | 5,000 | 10.9 s, 336 MB | 0.5–0.6 s, 119 MB | **0.04–0.05 s, 8 MB** |
 | 100,000 | not run | 7.6–8.6 s, 886 MB | **0.5–0.6 s, 78 MB** |
 
 Measured on a shared 4-core cloud server (Intel Skylake). Chrome ran once, the others three
 times. The tables hold the same data but aren't drawn identically. With a logo, badges and signed
-figures, Bloodpress took 0.05–0.06 s and 0.7–1.3 s.
+figures, Inkvein took 0.05–0.06 s and 0.7–1.3 s.
 
 ## Limits
 

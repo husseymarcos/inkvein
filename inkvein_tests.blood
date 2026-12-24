@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 fn lines(t: str, max: i64) -> Vec<str> fails { std.Malformed } {
     let spans: Vec<Span> = []

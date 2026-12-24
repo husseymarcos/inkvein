@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 /// A picture ready to go into the PDF.
 struct Logo {

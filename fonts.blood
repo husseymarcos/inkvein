@@ -1,4 +1,4 @@
-namespace bloodpress
+namespace inkvein
 
 /// Glyph widths in 1/1000 em, indexed by WinAnsi byte. The two fonts ship
 /// with every PDF reader, so nothing has to be embedded.

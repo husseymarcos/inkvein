@@ -32,14 +32,6 @@ separated by commas, semicolons or tabs.
 curl -fsSL https://raw.githubusercontent.com/husseymarcos/inkvein/main/install.sh | sh
 ```
 
-**npm:**
-
-```sh
-npm install -g inkvein
-# or run without installing:
-npx inkvein examples/sales.csv
-```
-
 **From source** (requires [Blood](https://blood-lang.org) 0.0.19):
 
 ```sh

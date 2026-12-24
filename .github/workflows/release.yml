@@ -68,12 +68,6 @@ jobs:
           name: archive-${{ matrix.target }}
           path: release-assets/*.tar.gz
 
-      - name: Upload binary for npm
-        uses: actions/upload-artifact@v4
-        with:
-          name: bin-${{ matrix.target }}
-          path: dist/${{ matrix.target }}/inkvein
-
   release:
     name: Publish GitHub Release
     needs: build
@@ -109,49 +103,3 @@ jobs:
               --title "$TAG" \
               --generate-notes
           fi
-
-  publish-npm:
-    name: Publish to npm
-    needs: release
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-
-      - name: Download binaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: bin-*
-          path: npm-artifacts
-
-      - name: Rearrange artifacts for staging
-        run: |
-          mkdir -p staged-bins
-          for dir in npm-artifacts/bin-*; do
-            target="${dir#npm-artifacts/bin-}"
-            mkdir -p "staged-bins/$target"
-            mv "$dir/inkvein" "staged-bins/$target/inkvein"
-          done
-
-      - name: Stage npm packages
-        run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          node npm/stage.mjs --version "$TAG" --artifacts staged-bins --out npm-dist
-
-      - name: Publish packages
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret is not set; skipping npm publish."
-            exit 0
-          fi
-          for pkg in inkvein-linux-x64 inkvein-linux-arm64 inkvein-darwin-arm64 inkvein; do
-            (cd "npm-dist/$pkg" && npm publish --access public)
-          done

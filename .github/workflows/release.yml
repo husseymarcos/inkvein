@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: macos-14
+            target: macos-arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+            | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          blood -V
+          blood check
+          blood test
+
+      - name: Build release binary
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          mkdir -p "dist/${{ matrix.target }}" release-assets
+          blood build --release -o "dist/${{ matrix.target }}/inkvein"
+          chmod 755 "dist/${{ matrix.target }}/inkvein"
+          "dist/${{ matrix.target }}/inkvein" examples/sales.csv -o /tmp/sales.pdf
+          test -s /tmp/sales.pdf
+          tar -czf "release-assets/inkvein-${VER}-${{ matrix.target }}.tar.gz" \
+            -C "dist/${{ matrix.target }}" inkvein
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: release-assets/*.tar.gz
+
+      - name: Upload binary for npm
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/inkvein
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate checksums
+        working-directory: release-assets
+        run: |
+          sha256sum inkvein-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+  publish-npm:
+    name: Publish to npm
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: npm-artifacts
+
+      - name: Rearrange artifacts for staging
+        run: |
+          mkdir -p staged-bins
+          for dir in npm-artifacts/bin-*; do
+            target="${dir#npm-artifacts/bin-}"
+            mkdir -p "staged-bins/$target"
+            mv "$dir/inkvein" "staged-bins/$target/inkvein"
+          done
+
+      - name: Stage npm packages
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          node npm/stage.mjs --version "$TAG" --artifacts staged-bins --out npm-dist
+
+      - name: Publish packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not set; skipping npm publish."
+            exit 0
+          fi
+          for pkg in inkvein-linux-x64 inkvein-linux-arm64 inkvein-darwin-arm64 inkvein; do
+            (cd "npm-dist/$pkg" && npm publish --access public)
+          done

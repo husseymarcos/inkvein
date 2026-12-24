@@ -1,0 +1,27 @@
+{
+  "name": "inkvein",
+  "version": "0.3.0",
+  "description": "Turn a CSV into a good-looking PDF report, fast.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/husseymarcos/inkvein.git"
+  },
+  "homepage": "https://github.com/husseymarcos/inkvein",
+  "bugs": "https://github.com/husseymarcos/inkvein/issues",
+  "keywords": ["csv", "pdf", "report", "cli", "blood"],
+  "bin": {
+    "inkvein": "bin/inkvein.js"
+  },
+  "files": [
+    "bin/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "optionalDependencies": {
+    "inkvein-linux-x64": "0.3.0",
+    "inkvein-linux-arm64": "0.3.0",
+    "inkvein-darwin-arm64": "0.3.0"
+  }
+}

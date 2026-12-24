@@ -1,12 +1,16 @@
 namespace inkvein
 
+/// Compression for pages. Level 6 makes them about 15% smaller and takes about
+/// three times as long.
+const PAGE_LEVEL: u8 = 1u8
+
 /// Renders the table as a finished PDF. Pages are drawn and compressed in
 /// parallel; the bytes are the same whatever the number of threads.
 pub fn render(t: Table, opts: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let l = plan(t, opts)?
     let numbers = [k for k in 0u64..l.pages.len()]
     let streams = std.tasks.par_map_dynamic(numbers, 4) { k =>
-        std.compress.deflate.deflate_zlib(draw_page(t, l, opts.accent, k).view_of())
+        std.compress.deflate.deflate_zlib_level(draw_page(t, l, opts.accent, k).view_of(), PAGE_LEVEL)
     }
     assemble(streams, l, opts.title)
 }
@@ -128,7 +132,7 @@ fn draw_page(t: Table, l: Layout, accent: Color, k: u64) -> std.bytes.Bytes {
     o.push_str("BT ")
     fill(mut o, accent.on())
     o.push_str("/B 8.5 Tf ")
-    draw_row(mut o, t, l, Slice { row: 0, from: 0, to: l.header_lines }, top, HELVETICA_BOLD, mut spans)
+    draw_row(mut o, t, l, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, HELVETICA_BOLD, mut spans)
     fill(mut o, INK)
     o.push_str("/R 8.5 Tf ")
     y = top - head
@@ -164,20 +168,19 @@ fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, fon
         let cell = t.cell(s.row, c)
         if cell.a == cell.b { continue }
         let bytes = text[cell.a..cell.b]
-        if s.row > 0 {
+        let at = if s.from == 0 { 0u64 } else { l.resume[s.resume + c] }
+        if at == ENDED { continue }
+        if s.row > 0 && s.from == 0 {
             if l.badge(c, bytes) is .Some(b) {
-                if s.from == 0 {
-                    fill(mut o, b.0)
-                    o.push_str("/B 7.5 Tf ")
-                    show(mut o, bytes, l.x[c] + PAD_X + BADGE_PAD, top - PAD_Y - SIZE)
-                    fill(mut o, INK)
-                    o.push_str("/R 8.5 Tf ")
-                }
+                fill(mut o, b.0)
+                o.push_str("/B 7.5 Tf ")
+                show(mut o, bytes, l.x[c] + PAD_X + BADGE_PAD, top - PAD_Y - SIZE)
+                fill(mut o, INK)
+                o.push_str("/R 8.5 Tf ")
                 continue
             }
             if l.looks[c] is .Signed && cell.width <= l.room(c) {
                 if sign_color(bytes) is .Some(color) {
-                    if s.from > 0 { continue }
                     fill(mut o, color)
                     place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE)
                     fill(mut o, INK)
@@ -186,13 +189,13 @@ fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, fon
             }
         }
         if cell.width <= l.room(c) {
-            if s.from == 0 { place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE) }
+            place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE)
             continue
         }
-        wrap(bytes, font, l.room(c), mut spans)
+        wrap_part(bytes, font, l.room(c), at, s.to - s.from, mut spans)
         let y = top - PAD_Y - SIZE
-        for i in s.from..least(s.to, spans.len()) {
-            let line = bytes[spans[i].a..spans[i].b]
+        for span in spans {
+            let line = bytes[span.a..span.b]
             place(mut o, line, text_width(line, font), l, c, y)
             y = y - LINE
         }

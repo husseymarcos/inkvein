@@ -65,12 +65,18 @@ pub struct Span { pub a: u64, pub b: u64 }
 /// Splits `t` into lines at most `max` wide (1/1000 em), at spaces when it
 /// can and inside a word when the word alone is too wide.
 pub fn wrap(t: [u8], font: [i64], max: i64, mut out: Vec<Span>) {
+    wrap_part(t, font, max, 0, t.len() + 1, mut out)
+}
+
+/// Up to `limit` lines of what `wrap` gives, from the line starting at `at`.
+fn wrap_part(t: [u8], font: [i64], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
     out.clear()
-    let start = 0u64
-    let space = 0u64
+    let start = at
+    let space = at
     let w: i64 = 0
-    let i = 0u64
+    let i = at
     while i < t.len() {
+        if out.len() >= limit { return }
         let c = t[i]
         if c == 10u8 {
             out.push(Span { a: start, b: i })
@@ -101,7 +107,7 @@ pub fn wrap(t: [u8], font: [i64], max: i64, mut out: Vec<Span>) {
         w = w + cw
         i = i + 1
     }
-    out.push(Span { a: start, b: t.len() })
+    if out.len() < limit { out.push(Span { a: start, b: t.len() }) }
 }
 
 pub fn text_width(t: [u8], font: [i64]) -> i64 {

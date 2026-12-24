@@ -29,6 +29,13 @@ fn parse_badge(spec: str) -> Option<Badges> {
     .Some(Badges { column: move column, colors: move colors })
 }
 
+/// `Fs.write` makes files only their owner can read; a report is for sharing.
+fn save(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
@@ -88,7 +95,7 @@ pub fn main() -> u8 {
             }
             if !logo.is_empty() { opts.logo = std.sys.Fs.read(logo)? }
             let t = read_csv(data)?
-            std.sys.Fs.write(output, render(t, opts)?)?
+            save(output, render(t, opts)?)?
             let rows = t.rows()
             std.sys.Stdio.eprintln("$rows rows -> $output")
             if t.lost > 0 {

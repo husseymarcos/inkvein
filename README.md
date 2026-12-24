@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="brand/logo.png" alt="Inkvein: glossy white press rollers printing a sheet with red table rows" width="160" />
+  <img src="brand/logo.png" alt="Inkvein: a white fountain pen nib with a red drop of ink at the tip" width="160" />
 </p>
 
 <h1 align="center">Inkvein</h1>

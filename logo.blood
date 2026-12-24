@@ -12,10 +12,10 @@ struct Logo {
     mask: Vec<u8>
 }
 
-/// The logo's box on the page at 300 dpi. Bigger pictures are scaled down to
+/// The logo's box on the page, at 300 dots per 72 points. Bigger pictures are scaled down to
 /// it: more pixels only make the file larger and slower to compress.
-const LOGO_PIXELS_W: u32 = 583
-const LOGO_PIXELS_H: u32 = 175
+const LOGO_PIXELS_W: u32 = (LOGO_W * 300 / 7200).to_u32()
+const LOGO_PIXELS_H: u32 = (LOGO_H * 300 / 7200).to_u32()
 
 /// A JPEG up to this size goes in as it came.
 const MAX_JPEG_PIXELS: u32 = 1000

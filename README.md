@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="brand/logo.png" alt="Bloodpress: a small vampire blood drop squeezed in a printing press" width="160" />
+  <img src="brand/logo.png" alt="Bloodpress: glossy white press rollers printing a sheet with red table rows" width="160" />
 </p>
 
 <h1 align="center">Bloodpress</h1>

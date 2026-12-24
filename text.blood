@@ -149,6 +149,7 @@ const MULTILINE: i64 = 1_000_000_000
 struct Added { width: i64, lost: u64 }
 
 /// Appends `src` as printed text and measures it on the way.
+@inline(always)
 fn TextStyle.push(s: TextStyle, mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> Added {
     let plain = if s.bold { ascii_width(src, HELVETICA_BOLD) } else { ascii_width(src, HELVETICA) }
     if plain >= 0 {

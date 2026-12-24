@@ -1,0 +1,11 @@
+namespace inkvein
+
+@export("inkvein_render_doc")
+pub fn wasm_render_doc(input: [u8], mut out: [u8]) -> u32 {
+    let pdf = render_doc(input)
+    let n = pdf.len()
+    if n <= out.len() {
+        for i in 0u64..n { out[i] = pdf[i] }
+    }
+    n.to_u32()
+}

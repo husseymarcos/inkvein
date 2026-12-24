@@ -110,6 +110,32 @@ fn wrap_part(t: [u8], font: [i64], max: i64, at: u64, limit: u64, mut out: Vec<S
     if out.len() < limit { out.push(Span { a: start, b: t.len() }) }
 }
 
+/// A `limit` for `TextStyle.wrap` that never cuts anything.
+const ALL_LINES: u64 = 0xffff_ffff_ffff_ffff
+
+/// A font at a size. Text is measured and printed with the same one.
+@derive(Copy, Eq)
+struct TextStyle { bold: bool, size: i64 }
+
+/// The width of `t` in 1/1000 em.
+fn TextStyle.width(s: TextStyle, t: [u8]) -> i64 {
+    if s.bold { text_width(t, HELVETICA_BOLD) } else { text_width(t, HELVETICA) }
+}
+
+/// The length of `t` on the page.
+fn TextStyle.measure(s: TextStyle, t: [u8]) -> i64 { s.length(s.width(t)) }
+
+/// Up to `limit` lines of `t`, at most `max` wide, from the line starting at `at`.
+fn TextStyle.wrap(s: TextStyle, t: [u8], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
+    if s.bold { wrap_part(t, HELVETICA_BOLD, max, at, limit, mut out) } else { wrap_part(t, HELVETICA, max, at, limit, mut out) }
+}
+
+/// A width in 1/1000 em as a length on the page.
+fn TextStyle.length(s: TextStyle, em: i64) -> i64 { em * s.size / 1000 }
+
+/// A length on the page as a width in 1/1000 em.
+fn TextStyle.em(s: TextStyle, length: i64) -> i64 { length * 1000 / s.size }
+
 pub fn text_width(t: [u8], font: [i64]) -> i64 {
     let w: i64 = 0
     for c in t { w = w + font[c.to_u64()] }

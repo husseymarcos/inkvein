@@ -306,7 +306,7 @@ fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
         place_slice(t, l, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, mut header, mut pills, mut spans)
     }
     let bar = Stripe { y: top - h, h: h }
-    let lines: Vec<PlacedLine> = []
+    let lines: Vec<PlacedLine> = Vec.with_capacity((l.pages[k].b - l.pages[k].a) * t.cols)
     let stripes: Vec<Stripe> = []
     let y = top - h
     for s in l.slices.view_of()[l.pages[k].a..l.pages[k].b] {
@@ -318,6 +318,7 @@ fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
     PlacedPage { title: move title, bar: bar, header: move header, stripes: move stripes, pills: move pills, lines: move lines }
 }
 
+@inline(always)
 fn place_slice(t: Table, l: Layout, s: Slice, top: i64, mut out: Vec<PlacedLine>, mut pills: Vec<Pill>, mut spans: Vec<Span>) {
     let style = if s.row == 0 { HEADER } else { BODY }
     let ink = if s.row == 0 { l.accent.on() } else { INK }
@@ -354,6 +355,7 @@ fn place_slice(t: Table, l: Layout, s: Slice, top: i64, mut out: Vec<PlacedLine>
 }
 
 /// Where text `length` long starts in a column.
+@inline(always)
 fn Layout.start(l: Layout, col: u64, length: i64) -> i64 {
     if l.right[col] { l.x[col + 1] - PAD_X - length } else { l.x[col] + PAD_X }
 }

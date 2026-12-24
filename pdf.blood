@@ -70,6 +70,7 @@ fn pill(mut o: std.bytes.Bytes, p: Pill) {
 struct Pen { x: i64, y: i64 }
 
 /// Shows `t` at an absolute position, inside a text block.
+@inline(always)
 fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: [u8], x: i64, y: i64) {
     num(mut o, x - pen.x)
     num(mut o, y - pen.y)

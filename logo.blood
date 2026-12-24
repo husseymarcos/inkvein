@@ -12,11 +12,25 @@ struct Logo {
     mask: Vec<u8>
 }
 
-/// Wider pictures are scaled down: a logo prints about 5 cm wide.
-const MAX_LOGO_PIXELS: u32 = 1000
+/// The logo's box on the page at 300 dpi. Bigger pictures are scaled down to
+/// it: more pixels only make the file larger and slower to compress.
+const LOGO_PIXELS_W: u32 = 583
+const LOGO_PIXELS_H: u32 = 175
+
+/// A JPEG up to this size goes in as it came.
+const MAX_JPEG_PIXELS: u32 = 1000
 
 fn read_logo(bytes: [u8]) -> Logo fails { Error } {
     try { load_logo(bytes)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.BadLogo }
+}
+
+/// The size, in pixels, a `w` by `h` picture is stored at.
+fn fit_logo(w: u32, h: u32) -> (u32, u32) {
+    if w <= LOGO_PIXELS_W && h <= LOGO_PIXELS_H { return (w, h) }
+    let (a, b) = (w.to_u64(), h.to_u64())
+    let (box_w, box_h) = (LOGO_PIXELS_W.to_u64(), LOGO_PIXELS_H.to_u64())
+    let (x, y) = if a * box_h > b * box_w { (box_w, (b * box_w + a / 2) / a) } else { ((a * box_h + b / 2) / b, box_h) }
+    (if x == 0 { 1 } else { x.to_u32() }, if y == 0 { 1 } else { y.to_u32() })
 }
 
 priv fn load_logo(bytes: [u8]) -> Logo fails { image.Error } {
@@ -25,15 +39,11 @@ priv fn load_logo(bytes: [u8]) -> Logo fails { image.Error } {
     if head.w == 0 || head.h == 0 { fail image.Error.Malformed }
     let pic = image.decode(bytes, caps)?
     // PDF readers take JPEG directly, so a small one goes in untouched.
-    if head.format == .Jpeg && head.channels != 4u8 && head.w <= MAX_LOGO_PIXELS && head.h <= MAX_LOGO_PIXELS {
+    if head.format == .Jpeg && head.channels != 4u8 && head.w <= MAX_JPEG_PIXELS && head.h <= MAX_JPEG_PIXELS {
         return Logo { w: head.w, h: head.h, data: bytes.to_vec(), jpeg: true, gray: head.channels == 1u8, mask: [] }
     }
-    let side = if pic.w > pic.h { pic.w } else { pic.h }
-    if side > MAX_LOGO_PIXELS {
-        let w = pic.w * MAX_LOGO_PIXELS / side
-        let h = pic.h * MAX_LOGO_PIXELS / side
-        pic = image.resample(pic, if w == 0 { 1 } else { w }, if h == 0 { 1 } else { h }, .Lanczos)?
-    }
+    let (w, h) = fit_logo(pic.w, pic.h)
+    if w != pic.w || h != pic.h { pic = image.resample(pic, w, h, .Lanczos)? }
     let rgb: Vec<u8> = Vec.with_capacity(pic.pixels.len() / 4 * 3)
     let alpha: Vec<u8> = Vec.with_capacity(pic.pixels.len() / 4)
     let opaque = true

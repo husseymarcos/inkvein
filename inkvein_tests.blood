@@ -136,3 +136,43 @@ test "a logo keeps its proportions inside its box" {
     let .Some(pic) = l.logo else { assert false; return }
     assert pic.mask.len() > 0
 }
+
+test "a big logo is stored at the size it prints" {
+    assert fit_logo(512, 512) == (175, 175)
+    assert fit_logo(2000, 100) == (583, 29)
+    assert fit_logo(100, 100) == (100, 100)
+    assert fit_logo(20000, 1) == (583, 1)
+}
+
+test "a cut row picks every cell up where the last page left it" {
+    let csv = std.bytes.Bytes.new()
+    csv.push_str("a,b,c,s\nshort,\"")
+    for i in 0u64..200u64 {
+        csv.push_u64(i)
+        csv.push_byte(10u8)
+    }
+    csv.push_str("\",\"")
+    for i in 0u64..90u64 {
+        csv.push_u64(i)
+        csv.push_byte(10u8)
+    }
+    csv.push_str("\",-5\n")
+    let t = read_csv(csv.view_of())?
+    let l = plan(t, Options { signed: ["s"] })?
+    let spans: Vec<Span> = []
+    let text = t.text.view_of()
+    let continued = 0u64
+    for s in l.slices {
+        if s.from == 0 { continue }
+        continued = continued + 1
+        assert l.resume[s.resume] == ENDED
+        assert l.resume[s.resume + 3] == ENDED
+        for c in 1u64..3u64 {
+            let cell = t.cell(1, c)
+            wrap(text[cell.a..cell.b], HELVETICA, l.room(c), mut spans)
+            let at = if s.from < spans.len() { spans[s.from].a } else { ENDED }
+            assert l.resume[s.resume + c] == at
+        }
+    }
+    assert continued > 2
+}

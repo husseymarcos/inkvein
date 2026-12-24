@@ -36,7 +36,17 @@ pub struct Options {
 /// Lines `from` up to `to` of one row. A row is only cut when it is taller
 /// than a whole page.
 @derive(Copy)
-struct Slice { row: u64, from: u64, to: u64 }
+struct Slice {
+    row: u64
+    from: u64
+    to: u64
+    /// Where this slice's entries start in `Layout.resume`, one per column. Only
+    /// set when `from` is past the first line.
+    resume: u64
+}
+
+/// In `Layout.resume`: the cell ended on an earlier page.
+const ENDED: u64 = 0xffff_ffff_ffff_ffff
 
 @derive(Copy)
 struct Page { a: u64, b: u64 }
@@ -56,6 +66,9 @@ struct Layout {
     head: i64
     header_lines: u64
     slices: Vec<Slice>
+    /// Byte in each cell where a continued slice picks up, so a long cell is
+    /// not wrapped again from its start on every page.
+    resume: Vec<u64>
     pages: Vec<Page>
 }
 
@@ -185,7 +198,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
 
     let l = Layout {
         width: width, height: height, x: move x, right: move right, looks: move looks, title: move title,
-        logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], pages: [],
+        logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], resume: [], pages: [],
     }
     let room = [l.room(c) for c in 0u64..t.cols]
     if records > 0 {
@@ -199,6 +212,8 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     for r in 1u64..records {
         let lines = lines_of(t, l, r, room, HELVETICA, mut spans)
         let from = 0u64
+        let resume = l.resume.len()
+        if lines > most { push_resume(t, mut l, r, room, lines, most, mut spans) }
         while from < lines {
             let to = if lines - from > most { from + most } else { lines }
             let h = row_height(to - from)
@@ -207,7 +222,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
                 first = l.slices.len()
                 left = full
             }
-            l.slices.push(Slice { row: r, from: from, to: to })
+            l.slices.push(Slice { row: r, from: from, to: to, resume: resume + from / most * t.cols })
             left = left - h
             from = to
         }
@@ -227,6 +242,26 @@ fn lines_of(t: Table, l: Layout, row: u64, room: [i64], font: [i64], mut spans: 
         if spans.len() > lines { lines = spans.len() }
     }
     lines
+}
+
+/// Notes where every cell of a cut row continues, for each of its slices.
+fn push_resume(t: Table, mut l: Layout, row: u64, room: [i64], lines: u64, most: u64, mut spans: Vec<Span>) {
+    let base = l.resume.len()
+    let slices = (lines + most - 1) / most
+    for _ in 0u64..slices * t.cols { l.resume.push(ENDED) }
+    let text = t.text.view_of()
+    for c in 0u64..t.starts[row + 1] - t.starts[row] {
+        let cell = t.cell(row, c)
+        if cell.width <= room[c] { continue }
+        let bytes = text[cell.a..cell.b]
+        if l.badge(c, bytes) is .Some(_) { continue }
+        wrap(bytes, HELVETICA, room[c], mut spans)
+        let k = 1u64
+        while k * most < spans.len() {
+            l.resume[base + k * t.cols + c] = spans[k * most].a
+            k = k + 1
+        }
+    }
 }
 
 fn least(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

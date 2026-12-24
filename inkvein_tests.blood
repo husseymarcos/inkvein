@@ -190,6 +190,14 @@ test "a cut row picks every cell up where the last page left it" {
     }
 }
 
+fn same_cells(a: Table, x: [Cell], b: Table, y: [Cell]) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0u64..x.len() {
+        if x[i].width != y[i].width || !b.says(y[i], a.name(x[i])) { return false }
+    }
+    true
+}
+
 test "reading on every thread gives the same table" {
     provide { std.tasks.Tasks.Deterministic } {
         let text = std.bytes.Bytes.new()
@@ -203,19 +211,11 @@ test "reading on every thread gives the same table" {
         let a = read_csv(text.view_of())?
         let b = read_parts(text.view_of(), 7)?
         assert a.rows() > 60
-        assert a.text.view_of() == b.text.view_of()
-        assert a.starts == b.starts
-        assert a.cols == b.cols
-        assert a.lost == b.lost
-        assert a.cells.len() == b.cells.len()
-        for i in 0u64..a.cells.len() {
-            let (x, y) = (a.cells[i], b.cells[i])
-            assert x.a == y.a && x.b == y.b && x.width == y.width
-        }
-        for i in 0u64..a.stats.len() {
-            let (x, y) = (a.stats[i], b.stats[i])
-            assert x.thin == y.thin && x.broken == y.broken && x.any == y.any && x.figures == y.figures
-        }
+        assert a.rows() == b.rows()
+        assert lost_characters(a, "") == lost_characters(b, "")
+        assert same_cells(a, a.header(), b, b.header())
+        for r in 0u64..a.rows() { assert same_cells(a, a.row(r), b, b.row(r)) }
+        assert a.columns == b.columns
     }
 }
 
@@ -255,7 +255,7 @@ test "a tall first row starts under the title, not on the next page" {
 
 test "non-breaking spaces in Windows figures are plain spaces" {
     let t = read_csv([110u8, 10u8, '1', 160u8, '2', '3', '4', 10u8])?
-    assert t.stats[0].figures
+    assert t.columns[0].is_figures()
     let l = plan(t, Options {})?
     assert l.right[0]
 }
@@ -315,4 +315,17 @@ test "text stays inside its column and keeps its size" {
         let col = if line.x < l.x[1] { 0u64 } else { 1u64 }
         assert line.x + BODY.measure(line.text) <= l.x[col + 1] - PAD_X
     }
+}
+
+test "rows and columns answer for short rows and line breaks" {
+    let t = read_csv(std.bytes.of_str("a,b\n1\n2,\"wide\nx\"\n"))?
+    assert t.rows() == 2
+    assert t.header().len() == 2
+    assert t.row(0).len() == 1
+    assert t.row(1)[1].is_broken()
+    assert t.columns[0].is_figures()
+    assert !t.columns[1].is_figures()
+    assert t.columns[1].widest == HEADER.width(Name.of("wide").printed())
+    let empty = read_csv(std.bytes.of_str(""))?
+    assert empty.rows() == 0 && empty.header().len() == 0
 }

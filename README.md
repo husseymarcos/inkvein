@@ -26,12 +26,17 @@ separated by commas, semicolons or tabs.
 
 ## Install
 
-You need [Blood](https://blood-lang.org) 0.0.19.
+**Shell (Linux x86_64/arm64, macOS arm64):**
 
 ```sh
-git clone https://github.com/husseymarcos/inkvein
-cd inkvein
-blood build inkvein.main --release -o ./inkvein
+curl -fsSL https://raw.githubusercontent.com/husseymarcos/inkvein/main/install.sh | sh
+```
+
+**From source** (requires [Blood](https://blood-lang.org) 0.0.19):
+
+```sh
+git clone https://github.com/husseymarcos/inkvein && cd inkvein
+blood build --release -o ~/.local/bin/inkvein
 ```
 
 ## Options

@@ -1,0 +1,328 @@
+namespace inkvein
+
+priv struct DocImage {
+    kind: u8
+    w: u32
+    h: u32
+    data_a: u64
+    data_b: u64
+}
+
+priv fn read_u32_le(b: [u8], mut pos: u64) -> u32 {
+    if pos + 4 > b.len() {
+        pos = b.len()
+        return 0u32
+    }
+    let v = b[pos].to_u32() | (b[pos + 1].to_u32() << 8) | (b[pos + 2].to_u32() << 16) | (b[pos + 3].to_u32() << 24)
+    pos = pos + 4
+    v
+}
+
+priv fn read_i32_le(b: [u8], mut pos: u64) -> i64 {
+    let u = read_u32_le(b, mut pos).to_i64()
+    if u >= 2_147_483_648 { u - 4_294_967_296 } else { u }
+}
+
+priv fn read_u8(b: [u8], mut pos: u64) -> u8 {
+    if pos >= b.len() { return 0u8 }
+    let v = b[pos]
+    pos = pos + 1
+    v
+}
+
+priv fn doc_num_scaled(mut o: std.bytes.Bytes, n: i64) {
+    num(mut o, n)
+}
+
+priv fn doc_rgb(mut o: std.bytes.Bytes, r: u8, g: u8, b: u8) {
+    num(mut o, r.to_i64() * 100 / 255)
+    num(mut o, g.to_i64() * 100 / 255)
+    num(mut o, b.to_i64() * 100 / 255)
+}
+
+/// Renders a binary document command stream into a finished PDF 1.4 byte vector.
+/// Coordinates are in hundredths of a point, top-down (origin at top-left).
+pub fn render_doc(input: [u8]) -> Vec<u8> {
+    let pos = 0u64
+    let page_w = read_i32_le(input, mut pos)
+    let page_h = read_i32_le(input, mut pos)
+    let title_len = read_u32_le(input, mut pos).to_u64()
+    let title_a = pos
+    let title_b = least(input.len(), pos + title_len)
+    pos = title_b
+    let creator_len = read_u32_le(input, mut pos).to_u64()
+    let creator_a = pos
+    let creator_b = least(input.len(), pos + creator_len)
+    pos = creator_b
+
+    let n_images = read_u32_le(input, mut pos).to_u64()
+    let images: Vec<DocImage> = Vec.with_capacity(n_images)
+    for _ in 0u64..n_images {
+        let kind = read_u8(input, mut pos)
+        let iw = read_u32_le(input, mut pos)
+        let ih = read_u32_le(input, mut pos)
+        let dlen = read_u32_le(input, mut pos).to_u64()
+        let da = pos
+        let db = least(input.len(), pos + dlen)
+        pos = db
+        images.push(DocImage { kind: kind, w: iw, h: ih, data_a: da, data_b: db })
+    }
+
+    let n_pages = read_u32_le(input, mut pos).to_u64()
+    let pages: Vec<std.bytes.Bytes> = Vec.with_capacity(n_pages)
+    let printed = std.bytes.Bytes.with_capacity(256)
+    for _ in 0u64..n_pages {
+        let n_ops = read_u32_le(input, mut pos).to_u64()
+        let s = std.bytes.Bytes.with_capacity(8192)
+        for _ in 0u64..n_ops {
+            let op = read_u8(input, mut pos)
+            if op == 1u8 {
+                let r = read_u8(input, mut pos)
+                let g = read_u8(input, mut pos)
+                let b = read_u8(input, mut pos)
+                doc_rgb(mut s, r, g, b)
+                s.push_str("rg\n")
+            } else if op == 2u8 {
+                let r = read_u8(input, mut pos)
+                let g = read_u8(input, mut pos)
+                let b = read_u8(input, mut pos)
+                doc_rgb(mut s, r, g, b)
+                s.push_str("RG\n")
+            } else if op == 3u8 {
+                let w = read_i32_le(input, mut pos)
+                doc_num_scaled(mut s, w)
+                s.push_str("w\n")
+            } else if op == 4u8 {
+                let x = read_i32_le(input, mut pos)
+                let y = read_i32_le(input, mut pos)
+                let w = read_i32_le(input, mut pos)
+                let h = read_i32_le(input, mut pos)
+                rect(mut s, x, page_h - y - h, w, h)
+            } else if op == 5u8 {
+                let x = read_i32_le(input, mut pos)
+                let y = read_i32_le(input, mut pos)
+                let w = read_i32_le(input, mut pos)
+                let h = read_i32_le(input, mut pos)
+                let rx_in = read_i32_le(input, mut pos)
+                let ry_in = read_i32_le(input, mut pos)
+                let rx = if rx_in * 2 > w { w / 2 } else { rx_in }
+                let ry = if ry_in * 2 > h { h / 2 } else { ry_in }
+                let x0 = x
+                let x1 = x + w
+                let y0 = page_h - y - h
+                let y1 = page_h - y
+                let kx = rx * 5523 / 10000
+                let ky = ry * 5523 / 10000
+                doc_num_scaled(mut s, x0 + rx)
+                doc_num_scaled(mut s, y0)
+                s.push_str("m ")
+                doc_num_scaled(mut s, x1 - rx)
+                doc_num_scaled(mut s, y0)
+                s.push_str("l ")
+                doc_num_scaled(mut s, x1 - rx + kx)
+                doc_num_scaled(mut s, y0)
+                doc_num_scaled(mut s, x1)
+                doc_num_scaled(mut s, y0 + ry - ky)
+                doc_num_scaled(mut s, x1)
+                doc_num_scaled(mut s, y0 + ry)
+                s.push_str("c ")
+                doc_num_scaled(mut s, x1)
+                doc_num_scaled(mut s, y1 - ry)
+                s.push_str("l ")
+                doc_num_scaled(mut s, x1)
+                doc_num_scaled(mut s, y1 - ry + ky)
+                doc_num_scaled(mut s, x1 - rx + kx)
+                doc_num_scaled(mut s, y1)
+                doc_num_scaled(mut s, x1 - rx)
+                doc_num_scaled(mut s, y1)
+                s.push_str("c ")
+                doc_num_scaled(mut s, x0 + rx)
+                doc_num_scaled(mut s, y1)
+                s.push_str("l ")
+                doc_num_scaled(mut s, x0 + rx - kx)
+                doc_num_scaled(mut s, y1)
+                doc_num_scaled(mut s, x0)
+                doc_num_scaled(mut s, y1 - ry + ky)
+                doc_num_scaled(mut s, x0)
+                doc_num_scaled(mut s, y1 - ry)
+                s.push_str("c ")
+                doc_num_scaled(mut s, x0)
+                doc_num_scaled(mut s, y0 + ry)
+                s.push_str("l ")
+                doc_num_scaled(mut s, x0)
+                doc_num_scaled(mut s, y0 + ry - ky)
+                doc_num_scaled(mut s, x0 + rx - kx)
+                doc_num_scaled(mut s, y0)
+                doc_num_scaled(mut s, x0 + rx)
+                doc_num_scaled(mut s, y0)
+                s.push_str("c f\n")
+            } else if op == 6u8 {
+                let x1 = read_i32_le(input, mut pos)
+                let y1 = read_i32_le(input, mut pos)
+                let x2 = read_i32_le(input, mut pos)
+                let y2 = read_i32_le(input, mut pos)
+                doc_num_scaled(mut s, x1)
+                doc_num_scaled(mut s, page_h - y1)
+                s.push_str("m ")
+                doc_num_scaled(mut s, x2)
+                doc_num_scaled(mut s, page_h - y2)
+                s.push_str("l S\n")
+            } else if op == 7u8 {
+                let x1 = read_i32_le(input, mut pos)
+                let y1 = read_i32_le(input, mut pos)
+                let x2 = read_i32_le(input, mut pos)
+                let y2 = read_i32_le(input, mut pos)
+                let x3 = read_i32_le(input, mut pos)
+                let y3 = read_i32_le(input, mut pos)
+                doc_num_scaled(mut s, x1)
+                doc_num_scaled(mut s, page_h - y1)
+                s.push_str("m ")
+                doc_num_scaled(mut s, x2)
+                doc_num_scaled(mut s, page_h - y2)
+                s.push_str("l ")
+                doc_num_scaled(mut s, x3)
+                doc_num_scaled(mut s, page_h - y3)
+                s.push_str("l f\n")
+            } else if op == 8u8 {
+                let bold = read_u8(input, mut pos) != 0u8
+                let size = read_i32_le(input, mut pos)
+                let x = read_i32_le(input, mut pos)
+                let y = read_i32_le(input, mut pos)
+                let tlen = read_u32_le(input, mut pos).to_u64()
+                let ta = pos
+                let tb = least(input.len(), pos + tlen)
+                pos = tb
+                printed.clear()
+                let _ = push_printed(mut printed, input[ta..tb], true)
+                s.push_str("BT ")
+                s.push_str(if bold { "/B " } else { "/R " })
+                doc_num_scaled(mut s, size)
+                s.push_str("Tf ")
+                doc_num_scaled(mut s, x)
+                doc_num_scaled(mut s, page_h - y)
+                s.push_str("Td(")
+                let bytes = printed.view_of()
+                if needs_escape(bytes) {
+                    for c in bytes {
+                        if c == '(' || c == ')' || c == 92u8 { s.push_byte(92u8) }
+                        s.push_byte(c)
+                    }
+                } else {
+                    s.push_bytes(bytes)
+                }
+                s.push_str(")Tj ET\n")
+            } else if op == 9u8 {
+                let idx = read_u32_le(input, mut pos)
+                let x = read_i32_le(input, mut pos)
+                let y = read_i32_le(input, mut pos)
+                let w = read_i32_le(input, mut pos)
+                let h = read_i32_le(input, mut pos)
+                s.push_str("q ")
+                doc_num_scaled(mut s, w)
+                s.push_str("0 0 ")
+                doc_num_scaled(mut s, h)
+                doc_num_scaled(mut s, x)
+                doc_num_scaled(mut s, page_h - y - h)
+                s.push_str("cm /I")
+                s.push_u64(idx.to_u64() + 1)
+                s.push_str(" Do Q\n")
+            }
+        }
+        pages.push(move s)
+    }
+
+    let est = 4096u64
+    for p in pages { est = est + p.len() + 256 }
+    for img in images { est = est + (img.data_b - img.data_a) + 256 }
+    let o = std.bytes.Bytes.with_capacity(est)
+    let at: Vec<u64> = Vec.with_capacity(6 + 2 * pages.len() + images.len())
+    o.push_str("%PDF-1.4\n%")
+    for _ in 0..4 { o.push_byte(226u8) }
+    o.push_byte(10u8)
+    begin(mut o, mut at)
+    o.push_str("<</Type/Catalog/Pages 2 0 R>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Type/Pages/MediaBox[0 0 ")
+    doc_num_scaled(mut o, page_w)
+    doc_num_scaled(mut o, page_h)
+    o.push_str("]/Resources<</Font<</R 3 0 R/B 4 0 R>>")
+    if images.len() > 0 {
+        let first_img = 6 + 2 * pages.len()
+        o.push_str("/XObject<<")
+        for i in 0u64..images.len() {
+            o.push_str("/I")
+            o.push_u64(i + 1)
+            o.push_byte(' ')
+            o.push_u64(first_img + i)
+            o.push_str(" 0 R")
+        }
+        o.push_str(">>")
+    }
+    o.push_str(">>/Count ")
+    o.push_u64(pages.len())
+    o.push_str("/Kids[")
+    for k in 0u64..pages.len() {
+        o.push_u64(6 + 2 * k)
+        o.push_str(" 0 R ")
+    }
+    o.push_str("]>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>\nendobj\n")
+    begin(mut o, mut at)
+    o.push_str("<</Producer(Inkvein)")
+    if creator_b > creator_a {
+        o.push_str("/Creator(")
+        printed.clear()
+        let _ = push_printed(mut printed, input[creator_a..creator_b], true)
+        for c in printed.view_of() {
+            if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
+            o.push_byte(c)
+        }
+        o.push_byte(')')
+    }
+    if title_b > title_a {
+        o.push_str("/Title<FEFF")
+        push_utf16_hex(mut o, input[title_a..title_b])
+        o.push_byte('>')
+    }
+    o.push_str(">>\nendobj\n")
+    for p in pages {
+        begin(mut o, mut at)
+        o.push_str("<</Type/Page/Parent 2 0 R/Contents ")
+        o.push_u64(at.len() + 1)
+        o.push_str(" 0 R>>\nendobj\n")
+        begin(mut o, mut at)
+        o.push_str("<</Length ")
+        o.push_u64(p.len())
+        o.push_str(">>stream\n")
+        o.push_bytes(p.view_of())
+        o.push_str("\nendstream\nendobj\n")
+    }
+    for img in images {
+        begin(mut o, mut at)
+        let gray = img.kind == 2u8 || img.kind == 4u8
+        let jpeg = img.kind == 0u8
+        push_image(mut o, img.w, img.h, gray, jpeg)
+        if img.kind == 3u8 || img.kind == 4u8 {
+            o.push_str("/DecodeParms<</Predictor 15/Colors ")
+            o.push_u64(if gray { 1u64 } else { 3u64 })
+            o.push_str("/BitsPerComponent 8/Columns ")
+            o.push_u64(img.w.to_u64())
+            o.push_str(">>")
+        }
+        push_stream(mut o, input[img.data_a..img.data_b])
+    }
+    let xref = o.len()
+    o.push_str("xref\n0 ")
+    o.push_u64(at.len() + 1)
+    o.push_str("\n0000000000 65535 f \n")
+    for v in at { push_xref_offset(mut o, v) }
+    o.push_str("trailer<</Size ")
+    o.push_u64(at.len() + 1)
+    o.push_str("/Root 1 0 R/Info 5 0 R>>\nstartxref\n")
+    o.push_u64(xref)
+    o.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move o)
+}

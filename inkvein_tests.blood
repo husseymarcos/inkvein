@@ -358,3 +358,37 @@ test "uniform tables paginate without slices and render badges, signs and escape
         assert pdf.len() > 500
     }
 }
+
+fn push_u32_le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 255).to_u8())
+    buf.push_byte(((v >> 8) & 255).to_u8())
+    buf.push_byte(((v >> 16) & 255).to_u8())
+    buf.push_byte(((v >> 24) & 255).to_u8())
+}
+
+test "render_doc emits a valid PDF from a binary command stream" {
+    let buf = std.bytes.Bytes.new()
+    push_u32_le(mut buf, 59528u32)
+    push_u32_le(mut buf, 84189u32)
+    push_u32_le(mut buf, 4u32)
+    buf.push_str("Test")
+    push_u32_le(mut buf, 6u32)
+    buf.push_str("PayPos")
+    push_u32_le(mut buf, 0u32)
+    push_u32_le(mut buf, 1u32)
+    push_u32_le(mut buf, 2u32)
+    buf.push_byte(1u8)
+    buf.push_byte(16u8)
+    buf.push_byte(36u8)
+    buf.push_byte(78u8)
+    buf.push_byte(8u8)
+    buf.push_byte(1u8)
+    push_u32_le(mut buf, 1600u32)
+    push_u32_le(mut buf, 3200u32)
+    push_u32_le(mut buf, 5000u32)
+    push_u32_le(mut buf, 4u32)
+    buf.push_str("Hola")
+    let pdf = render_doc(buf.view_of())
+    assert pdf[0] == '%'
+    assert pdf.len() > 500
+}

@@ -9,6 +9,20 @@ fn lines(t: str, max: i64) -> Vec<str> fails { std.Malformed } {
     out
 }
 
+/// The text of each line on page `k` whose left edge is in column `col`.
+fn placed(t: Table, l: Layout, k: u64, col: u64) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    for line in place_page(t, l, k).lines {
+        if line.x >= l.x[col] && line.x < l.x[col + 1] { out.push(std.text.from_utf8_slice(line.text)?) }
+    }
+    out
+}
+
+fn color_of(t: Table, l: Layout, text: str) -> Option<Color> {
+    for line in place_page(t, l, 0).lines { if same(line.text, std.bytes.of_str(text)) { return .Some(line.color) } }
+    .None
+}
+
 test "wraps at spaces, inside long words and at line breaks" {
     // Helvetica digits are 556 wide and a space 278.
     assert lines("11 22 33", 2502)? == ["11 22", "33"]
@@ -114,11 +128,16 @@ test "figures take the color of their sign" {
 test "chosen badge colors win and the rest get their own" {
     let t = read_csv(std.bytes.of_str("n,s\n1,A\n2,B\n3,C\n4,B\n"))?
     let l = plan(t, Options { badges: [Badges { column: "s", colors: [("B", RED)] }] })?
-    let .Some(a) = l.badge(t, 1, t.cell(1, 1)) else { assert false; return }
-    let .Some(b) = l.badge(t, 1, t.cell(2, 1)) else { assert false; return }
-    let .Some(c) = l.badge(t, 1, t.cell(3, 1)) else { assert false; return }
-    assert b.0 == RED
-    assert a.0 != c.0
+    assert color_of(t, l, "B") == .Some(RED)
+    assert color_of(t, l, "A") != color_of(t, l, "C")
+    let page = place_page(t, l, 0)
+    assert page.pills.len() == 4
+    for line in page.lines {
+        if line.style != BADGE { continue }
+        let around = false
+        for p in page.pills { if p.x < line.x && p.y < line.y && p.y + BADGE_H > line.y && p.x + p.w > line.x + BADGE.measure(line.text) { around = true } }
+        assert around
+    }
 }
 
 test "a wrong column or logo is an error, not a broken PDF" {
@@ -161,22 +180,14 @@ test "a cut row picks every cell up where the last page left it" {
     csv.push_str("\",-5\n")
     let t = read_csv(csv.view_of())?
     let l = plan(t, Options { signed: ["s"] })?
-    let spans: Vec<Span> = []
-    let text = t.text.view_of()
-    let continued = 0u64
-    for s in l.slices {
-        if s.from == 0 { continue }
-        continued = continued + 1
-        assert l.resume[s.resume] == ENDED
-        assert l.resume[s.resume + 3] == ENDED
-        for c in 1u64..3u64 {
-            let cell = t.cell(1, c)
-            wrap(text[cell.a..cell.b], HELVETICA, l.room(c), mut spans)
-            let at = if s.from < spans.len() { spans[s.from].a } else { ENDED }
-            assert l.resume[s.resume + c] == at
-        }
+    assert l.pages.len() > 2
+    let counts = [1u64, 200u64, 90u64, 1u64]
+    for c in 0u64..4u64 {
+        let all: Vec<str> = []
+        for k in 0u64..l.pages.len() { for line in placed(t, l, k, c)? { all.push(line.clone()) } }
+        assert all.len() == counts[c]
+        if c == 1 || c == 2 { for i in 0u64..all.len() { assert all[i] == "$i" } }
     }
-    assert continued > 2
 }
 
 test "reading on every thread gives the same table" {
@@ -229,18 +240,16 @@ test "a tall first row starts under the title, not on the next page" {
         csv.push_str("\"\n")
         let t = read_csv(csv.view_of())?
         let l = plan(t, Options { title: "T" })?
-        let cell = t.cell(1, 0)
-        let spans: Vec<Span> = []
-        wrap(t.text.view_of()[cell.a..cell.b], HELVETICA, l.room(0), mut spans)
         let next = 0u64
-        for p in l.pages {
-            assert p.b == p.a + 1
-            let s = l.slices[p.a]
-            assert s.from == next
-            if s.from > 0 { assert l.resume[s.resume] == spans[s.from].a }
-            next = s.to
+        for k in 0u64..l.pages.len() {
+            let lines = placed(t, l, k, 0)?
+            assert lines.len() > 0
+            for line in lines {
+                assert line == "$next"
+                next = next + 1
+            }
         }
-        assert next == count + 1
+        assert next == count
     }
 }
 
@@ -259,10 +268,9 @@ test "names the fonts can't show only match themselves" {
     let missing = try { find_column(t, "大阪")?; false } catch { _ => true }
     assert missing
     let l = plan(t, Options { badges: [Badges { column: "漢字", colors: [("漢", RED), ("京", GREEN)] }] })?
-    let .Some(a) = l.badge(t, 0, t.cell(1, 0)) else { assert false; return }
-    let .Some(b) = l.badge(t, 0, t.cell(2, 0)) else { assert false; return }
-    assert a.0 == RED
-    assert b.0 == GREEN.readable()
+    let lines = place_page(t, l, 0).lines
+    assert lines[0].color == RED
+    assert lines[3].color == GREEN.readable()
 }
 
 test "lost characters in the title count too" {
@@ -293,4 +301,18 @@ test "too many columns is an error, and narrow ones still fit" {
     let refused = try { page_count(read_csv(wide.view_of())?, Options {})?; false } catch { Error.TooManyColumns => true, _ => false }
     assert refused
     assert page_count(read_csv(thin.view_of())?, Options {})? == 1
+}
+
+test "text stays inside its column and keeps its size" {
+    let t = read_csv(std.bytes.of_str("name,amount\nsome words that have to wrap because this column is given far too little room for all of them on one line of the page,-3\nx,1234.50\n"))?
+    let l = plan(t, Options { signed: ["amount"], accent: WHITE })?
+    let page = place_page(t, l, 0)
+    assert page.header[0].style == HEADER && page.header[0].color == INK
+    assert color_of(t, l, "-3") == .Some(RED)
+    assert page.stripes.len() == 1
+    for line in page.lines {
+        assert line.style == BODY
+        let col = if line.x < l.x[1] { 0u64 } else { 1u64 }
+        assert line.x + BODY.measure(line.text) <= l.x[col + 1] - PAD_X
+    }
 }

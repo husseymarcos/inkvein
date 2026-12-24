@@ -53,7 +53,7 @@ standard input.
 ## As a library
 
 ```sh
-blood pkg add github:husseymarcos/inkvein@v0.2.0 --caps .Scheduler
+blood pkg add github:husseymarcos/inkvein@v0.3.0 --caps .Scheduler
 ```
 
 ```blood
@@ -63,6 +63,8 @@ let pdf = inkvein.render(table, inkvein.Options {
     badges: [inkvein.Badges { column: "Status" }]
 })?
 ```
+
+`inkvein.lost_characters(table, title)` counts the characters that will print as `?`.
 
 `render` draws pages in parallel, which is what the `.Scheduler` permission is for. Call it inside
 `provide { std.tasks.PoolTasks }`.

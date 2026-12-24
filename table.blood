@@ -1,11 +1,9 @@
 namespace inkvein
 
-/// One cell: its bytes in `Table.text`, and its width in 1/1000 em. `width`
-/// is `MULTILINE` when the text has a line break of its own.
+/// One cell: its bytes in `Table.text`, and its width in 1/1000 em, or
+/// `MULTILINE`. The header is measured in bold.
 @derive(Copy)
 struct Cell { a: u64, b: u64, width: i64 }
-
-const MULTILINE: i64 = 1_000_000_000
 
 /// A CSV file read into memory. The first record is the header.
 pub struct Table {
@@ -15,8 +13,8 @@ pub struct Table {
     starts: Vec<u64>
     cols: u64
     stats: Vec<Stat>
-    /// Characters the built-in fonts can't show, printed as `?`.
-    pub lost: u64
+    /// Lost characters.
+    lost: u64
     /// The original text of cells that lost characters, by where they start.
     raws: Vec<Raw>
 }
@@ -46,10 +44,16 @@ fn Table.cell(t: Table, row: u64, col: u64) -> Cell {
     if at < t.starts[row + 1] { t.cells[at] } else { Cell { a: 0, b: 0, width: 0 } }
 }
 
+/// Lost characters in the table and title: the PDF's fonts don't have them, so
+/// they print as `?`.
+pub fn lost_characters(t: Table, title: str) -> u64 { t.lost + Name.of(title).lost }
+
+fn Table.printed(t: Table, cell: Cell) -> Printed { Printed { bytes: t.text.view_of()[cell.a..cell.b] } }
+
 /// Whether the cell says `name`. Characters that print as `?` still count as
 /// different from each other.
 fn Table.says(t: Table, cell: Cell, name: Name) -> bool {
-    if !same(t.text.view_of()[cell.a..cell.b], name.text) { return false }
+    if !same(t.printed(cell).bytes, name.text) { return false }
     let low = 0u64
     let high = t.raws.len()
     while low < high {
@@ -64,12 +68,12 @@ fn Table.says(t: Table, cell: Cell, name: Name) -> bool {
 fn Table.name(t: Table, cell: Cell) -> Name {
     let raw: Vec<u8> = []
     for r in t.raws { if r.a == cell.a { raw = r.text.clone(); break } }
-    Name { text: t.text.view_of()[cell.a..cell.b].to_vec(), raw: move raw }
+    Name { text: t.printed(cell).bytes.to_vec(), raw: move raw, lost: 0 }
 }
 
 /// Picks `,`, `;` or tab: whichever the first line with text has most of. Excel writes
 /// `;` wherever the comma is the decimal mark.
-pub fn sniff_delimiter(data: [u8]) -> u8 {
+fn sniff_delimiter(data: [u8]) -> u8 {
     let comma = 0u64
     let semi = 0u64
     let tab = 0u64
@@ -88,17 +92,6 @@ pub fn sniff_delimiter(data: [u8]) -> u8 {
         if c == 9u8 { tab = tab + 1 }
     }
     if semi > comma && semi >= tab { ';' } else if tab > comma { 9u8 } else { ',' }
-}
-
-/// Width of text that is all printable ASCII, the same bytes in WinAnsi, or -1.
-@overflow(wrap)
-fn ascii_width(t: [u8], font: [i64]) -> i64 {
-    let w: i64 = 0
-    for c in t {
-        if c < 32u8 || c > 126u8 { return -1 }
-        w = w + font[c.to_u64()]
-    }
-    w
 }
 
 pub fn read_csv(data: [u8]) -> Table fails { csv.Error } {
@@ -172,23 +165,15 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
     while cur.next_record(data, opts, mut rec)? is .Some(row) {
         if row.fields == 0 { continue }
         let header = headed && starts.len() == 1
-        let font: [i64] = if header { HELVETICA_BOLD } else { HELVETICA }
+        let style = if header { HEADER } else { BODY }
         while stats.len() < rec.len() { stats.push(Stat { thin: -1, broken: false, any: false, figures: true }) }
         for i in 0u64..rec.len() {
             let a = text.len()
             let field = rec.field(i)
-            let width = ascii_width(field, font)
-            if width >= 0 {
-                text.push_bytes(field)
-            } else {
-                let missing = push_win_ansi(mut text, field, utf8)
-                if missing > 0 { raws.push(Raw { a: a, text: field.to_vec() }) }
-                lost = lost + missing
-                width = 0
-                for c in text.view_of()[a..text.len()] {
-                    if c == 10u8 { width = MULTILINE } else { width = width + font[c.to_u64()] }
-                }
-            }
+            let added = style.push(mut text, field, utf8)
+            let width = added.width
+            if added.lost > 0 { raws.push(Raw { a: a, text: field.to_vec() }) }
+            lost = lost + added.lost
             let b = text.len()
             cells.push(Cell { a: a, b: b, width: width })
             if a == b { continue }
@@ -196,7 +181,8 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
             if width >= MULTILINE { s.broken = true } else if width > s.thin { s.thin = width }
             if !header {
                 s.any = true
-                if s.figures && !is_figure(text.view_of()[a..b]) { s.figures = false }
+                let shown = Printed { bytes: text.view_of()[a..b] }
+                if s.figures && !shown.is_figure() { s.figures = false }
             }
             stats[i] = s
         }

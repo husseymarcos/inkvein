@@ -96,35 +96,8 @@ enum Look {
 /// Values past this many share one color, so a column of unique values stays fast.
 const MAX_BADGE_COLORS: u64 = 64
 
-/// A name given in the options, to look for in the table.
-struct Name {
-    /// As it prints.
-    text: Vec<u8>
-    /// As it was given, when some of it prints as `?`; otherwise empty.
-    raw: Vec<u8>
-}
-
-fn name_of(text: str) -> Name {
-    let out = std.bytes.Bytes.new()
-    let src: [u8] = std.bytes.of_str(text)
-    let lost = push_win_ansi(mut out, src, true)
-    Name { text: std.bytes.Bytes.into_vec(move out), raw: if lost > 0 { src.to_vec() } else { [] } }
-}
-
-/// Characters of the table and title that print as `?`.
-pub fn lost_characters(t: Table, title: str) -> u64 {
-    let out = std.bytes.Bytes.new()
-    t.lost + push_win_ansi(mut out, std.bytes.of_str(title), true)
-}
-
-fn same(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
-    true
-}
-
 fn find_column(t: Table, name: str) -> u64 fails { Error } {
-    let want = name_of(name)
+    let want = Name.of(name)
     if t.starts.len() > 1 {
         for c in 0u64..t.starts[1] {
             if t.says(t.cell(0, c), want) { return c }
@@ -146,7 +119,7 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
         let names: Vec<Name> = []
         let colors: Vec<Color> = []
         for pair in b.colors {
-            names.push(name_of(pair.0))
+            names.push(Name.of(pair.0))
             colors.push(pair.1.readable())
         }
         let next = 0u64
@@ -166,21 +139,8 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
     out
 }
 
-/// Red for a figure below zero, green above it, nothing for zero, text or a
-/// date such as 2024-01-05.
-fn sign_color(t: [u8]) -> Option<Color> {
-    if !is_figure(t) { return .None }
-    let below = false
-    let zero = true
-    for i in 0u64..t.len() {
-        let c = t[i]
-        if c == '-' {
-            if i > 0 && i + 1 < t.len() && is_digit(t[i - 1]) && is_digit(t[i + 1]) { return .None }
-            below = true
-        }
-        if c >= '1' && c <= '9' { zero = false }
-    }
-    if zero { .None } else if below { .Some(RED) } else { .Some(GREEN) }
+/// Red for a figure below zero, green above it, nothing for the rest.
+fn sign_color(t: Printed) -> Option<Color> {
+    let sign = t.sign()
+    if sign == 0 { .None } else if sign < 0 { .Some(RED) } else { .Some(GREEN) }
 }
-
-fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }

@@ -1,11 +1,19 @@
 namespace inkvein
 
-/// Appends `src` to `out` in WinAnsi, the encoding of the built-in PDF fonts,
-/// and returns how many characters had no equivalent and became `?`.
+/// Printed text: the characters the PDF's fonts have, one byte each, in the
+/// encoding called WinAnsi. It borrows the buffer it was written to.
+@derive(Copy)
+struct Printed { bytes: [u8] }
+
+/// One line of wrapped text.
+fn Printed.line(t: Printed, s: Span) -> Printed { Printed { bytes: t.bytes[s.a..s.b] } }
+
+/// Appends `src` to `out` as printed text, and returns how many characters
+/// were lost: the fonts don't have them, so they became `?`.
 ///
 /// Files that aren't valid UTF-8 are read as WinAnsi already: that is how
 /// Excel on Windows saves a plain CSV.
-pub fn push_win_ansi(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
+fn push_printed(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
     let lost = 0u64
     let i = 0u64
     while i < src.len() {
@@ -15,11 +23,7 @@ pub fn push_win_ansi(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
             i = i + 1
             continue
         }
-        let n = if b >= 240u8 { 4u64 } else if b >= 224u8 { 3u64 } else { 2u64 }
-        let cp = if n == 4 { b.to_u32() & 7 } else if n == 3 { b.to_u32() & 15 } else { b.to_u32() & 31 }
-        for k in 1u64..n { cp = (cp << 6) | (src[i + k].to_u32() & 63) }
-        i = i + n
-        let c = win_ansi(cp)
+        let c = win_ansi(next_char(src, mut i))
         if c == 0u8 { continue }
         if c == 1u8 {
             lost = lost + 1
@@ -29,6 +33,16 @@ pub fn push_win_ansi(mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> u64 {
         }
     }
     lost
+}
+
+/// The code point at byte `i` of valid UTF-8. Moves `i` past it.
+fn next_char(src: [u8], mut i: u64) -> u32 {
+    let b = src[i].to_u32()
+    let n = if b >= 240 { 4u64 } else if b >= 224 { 3u64 } else if b >= 192 { 2u64 } else { 1u64 }
+    let cp = if n == 4 { b & 7 } else if n == 3 { b & 15 } else if n == 2 { b & 31 } else { b }
+    for k in 1u64..n { cp = (cp << 6) | (src[i + k].to_u32() & 63) }
+    i = i + n
+    cp
 }
 
 priv fn push_char(mut out: std.bytes.Bytes, b: u8) {
@@ -60,16 +74,12 @@ priv fn win_ansi(cp: u32) -> u8 {
 
 /// A line of a cell: the bytes from `a` up to `b`.
 @derive(Copy)
-pub struct Span { pub a: u64, pub b: u64 }
+struct Span { a: u64, b: u64 }
 
 /// Splits `t` into lines at most `max` wide (1/1000 em), at spaces when it
-/// can and inside a word when the word alone is too wide.
-pub fn wrap(t: [u8], font: [i64], max: i64, mut out: Vec<Span>) {
-    wrap_part(t, font, max, 0, t.len() + 1, mut out)
-}
-
-/// Up to `limit` lines of what `wrap` gives, from the line starting at `at`.
-fn wrap_part(t: [u8], font: [i64], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
+/// can and inside a word when the word alone is too wide. Gives up to `limit`
+/// lines, from the one starting at `at`.
+priv fn wrap_part(t: [u8], font: [i64], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
     out.clear()
     let start = at
     let space = at
@@ -118,16 +128,39 @@ const ALL_LINES: u64 = 0xffff_ffff_ffff_ffff
 struct TextStyle { bold: bool, size: i64 }
 
 /// The width of `t` in 1/1000 em.
-fn TextStyle.width(s: TextStyle, t: [u8]) -> i64 {
-    if s.bold { text_width(t, HELVETICA_BOLD) } else { text_width(t, HELVETICA) }
+fn TextStyle.width(s: TextStyle, t: Printed) -> i64 {
+    if s.bold { text_width(t.bytes, HELVETICA_BOLD) } else { text_width(t.bytes, HELVETICA) }
 }
 
 /// The length of `t` on the page.
-fn TextStyle.measure(s: TextStyle, t: [u8]) -> i64 { s.length(s.width(t)) }
+fn TextStyle.measure(s: TextStyle, t: Printed) -> i64 { s.length(s.width(t)) }
 
 /// Up to `limit` lines of `t`, at most `max` wide, from the line starting at `at`.
-fn TextStyle.wrap(s: TextStyle, t: [u8], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
-    if s.bold { wrap_part(t, HELVETICA_BOLD, max, at, limit, mut out) } else { wrap_part(t, HELVETICA, max, at, limit, mut out) }
+fn TextStyle.wrap(s: TextStyle, t: Printed, max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
+    if s.bold { wrap_part(t.bytes, HELVETICA_BOLD, max, at, limit, mut out) } else { wrap_part(t.bytes, HELVETICA, max, at, limit, mut out) }
+}
+
+/// The width of text with a line break of its own.
+const MULTILINE: i64 = 1_000_000_000
+
+/// What `TextStyle.push` added: its width in 1/1000 em, or `MULTILINE`, and
+/// how many characters it lost.
+@derive(Copy)
+struct Added { width: i64, lost: u64 }
+
+/// Appends `src` as printed text and measures it on the way.
+@inline(always)
+fn TextStyle.push(s: TextStyle, mut out: std.bytes.Bytes, src: [u8], utf8: bool) -> Added {
+    let plain = if s.bold { ascii_width(src, HELVETICA_BOLD) } else { ascii_width(src, HELVETICA) }
+    if plain >= 0 {
+        out.push_bytes(src)
+        return Added { width: plain, lost: 0 }
+    }
+    let a = out.len()
+    let lost = push_printed(mut out, src, utf8)
+    let t = Printed { bytes: out.view_of()[a..out.len()] }
+    for c in t.bytes { if c == 10u8 { return Added { width: MULTILINE, lost: lost } } }
+    Added { width: s.width(t), lost: lost }
 }
 
 /// A width in 1/1000 em as a length on the page.
@@ -136,8 +169,75 @@ fn TextStyle.length(s: TextStyle, em: i64) -> i64 { em * s.size / 1000 }
 /// A length on the page as a width in 1/1000 em.
 fn TextStyle.em(s: TextStyle, length: i64) -> i64 { length * 1000 / s.size }
 
-pub fn text_width(t: [u8], font: [i64]) -> i64 {
+priv fn text_width(t: [u8], font: [i64]) -> i64 {
     let w: i64 = 0
     for c in t { w = w + font[c.to_u64()] }
     w
+}
+
+/// Width of text that is all printable ASCII, the same bytes in WinAnsi, or -1.
+@overflow(wrap)
+fn ascii_width(t: [u8], font: [i64]) -> i64 {
+    let w: i64 = 0
+    for c in t {
+        if c < 32u8 || c > 126u8 { return -1 }
+        w = w + font[c.to_u64()]
+    }
+    w
+}
+
+const EURO: u8 = 128u8
+
+/// A figure such as `$ 1.234,50`, `-3`, `12%` or `USD`-less amounts: digits
+/// with only money and number marks around them.
+fn Printed.is_figure(t: Printed) -> bool {
+    let digit = false
+    for c in t.bytes {
+        if is_digit(c) { digit = true; continue }
+        if !(c == '.' || c == ',' || c == '-' || c == '+' || c == '%' || c == '$' || c == ' ' || c == EURO) { return false }
+    }
+    digit
+}
+
+/// -1 for a figure below zero, 1 for one above it, and 0 for zero, text or a
+/// date such as 2024-01-05.
+fn Printed.sign(t: Printed) -> i64 {
+    if !t.is_figure() { return 0 }
+    let below = false
+    let zero = true
+    for i in 0u64..t.bytes.len() {
+        let c = t.bytes[i]
+        if c == '-' {
+            if i > 0 && i + 1 < t.bytes.len() && is_digit(t.bytes[i - 1]) && is_digit(t.bytes[i + 1]) { return 0 }
+            below = true
+        }
+        if c >= '1' && c <= '9' { zero = false }
+    }
+    if zero { 0 } else if below { -1 } else { 1 }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Printed text with a buffer of its own, for text that comes from the options.
+/// Two names are the same only if they were before any character was lost.
+struct Name {
+    text: Vec<u8>
+    /// The text as it was given, when it lost characters; otherwise empty.
+    raw: Vec<u8>
+    lost: u64
+}
+
+fn Name.of(text: str) -> Name {
+    let out = std.bytes.Bytes.new()
+    let src: [u8] = std.bytes.of_str(text)
+    let lost = push_printed(mut out, src, true)
+    Name { text: std.bytes.Bytes.into_vec(move out), raw: if lost > 0 { src.to_vec() } else { [] }, lost: lost }
+}
+
+fn Name.printed(n: Name) -> Printed { Printed { bytes: n.text } }
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
 }

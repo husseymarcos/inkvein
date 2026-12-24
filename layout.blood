@@ -63,7 +63,8 @@ struct Layout {
     right: Vec<bool>
     looks: Vec<Look>
     accent: Color
-    title: Vec<Vec<u8>>
+    title: Name
+    title_lines: Vec<Span>
     logo: Option<Logo>
     logo_w: i64
     logo_h: i64
@@ -81,7 +82,7 @@ struct Layout {
 fn Layout.badge(l: Layout, t: Table, col: u64, cell: Cell) -> Option<(Color, i64)> {
     if l.looks[col] is .Badge { names, colors } {
         if cell.a == cell.b || cell.width >= MULTILINE { return .None }
-        let w = badge_width(t.text.view_of()[cell.a..cell.b])
+        let w = badge_width(t.printed(cell))
         if w > l.x[col + 1] - l.x[col] - 2 * PAD_X { return .None }
         for i in 0u64..names.len() { if t.says(cell, names[i]) { return .Some((colors[i], w)) } }
         return .Some((GRAY, w))
@@ -89,20 +90,9 @@ fn Layout.badge(l: Layout, t: Table, col: u64, cell: Cell) -> Option<(Color, i64
     .None
 }
 
-fn badge_width(t: [u8]) -> i64 { BADGE.measure(t) + 2 * BADGE_PAD }
+fn badge_width(t: Printed) -> i64 { BADGE.measure(t) + 2 * BADGE_PAD }
 
 fn row_height(lines: u64) -> i64 { lines.to_i64() * LINE + 2 * PAD_Y }
-
-/// A figure such as `$ 1.234,50`, `-3`, `12%` or `USD`-less amounts: digits
-/// with only money and number marks around them.
-fn is_figure(t: [u8]) -> bool {
-    let digit = false
-    for c in t {
-        if c >= '0' && c <= '9' { digit = true; continue }
-        if !(c == '.' || c == ',' || c == '-' || c == '+' || c == '%' || c == '$' || c == ' ' || c == 128u8) { return false }
-    }
-    digit
-}
 
 /// Shares `total` out. Columns that need less than an even share get what
 /// they need; the rest split what's left.
@@ -133,7 +123,6 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
 fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     let looks = looks(t, opts)?
     let (width, height): (i64, i64) = if opts.landscape { (84200, 59500) } else { (59500, 84200) }
-    let text = t.text.view_of()
     let records = t.starts.len() - 1
     let need: Vec<i64> = []
     let right: Vec<bool> = []
@@ -147,18 +136,18 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
             for r in 0u64..records {
                 let cell = t.cell(r, c)
                 if cell.a == cell.b { continue }
-                let bytes = text[cell.a..cell.b]
+                let text = t.printed(cell)
                 let w = cell.width
                 if w >= MULTILINE {
                     w = 0
-                    HEADER.wrap(bytes, MULTILINE, 0, ALL_LINES, mut spans)
+                    HEADER.wrap(text, MULTILINE, 0, ALL_LINES, mut spans)
                     for s in spans {
-                        let lw = HEADER.width(bytes[s.a..s.b])
+                        let lw = HEADER.width(text.line(s))
                         if lw > w { w = lw }
                     }
                 }
                 w = BODY.length(w) + 10
-                if r > 0 && pills && cell.width < MULTILINE { w = badge_width(bytes) }
+                if r > 0 && pills && cell.width < MULTILINE { w = badge_width(text) }
                 if w > widest { widest = w }
             }
         }
@@ -190,13 +179,13 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
         }
         logo = .Some(move pic)
     }
-    let title: Vec<Vec<u8>> = []
+    let title = Name.of(opts.title)
+    let title_lines: Vec<Span> = []
     if !opts.title.is_empty() {
-        let bytes = name_of(opts.title).text
-        TITLE.wrap(bytes, TITLE.em(width - 2 * MARGIN - logo_w - HEAD_GAP), 0, ALL_LINES, mut spans)
-        for i in 0u64..least(spans.len(), MAX_TITLE_LINES) { title.push(bytes[spans[i].a..spans[i].b].to_vec()) }
+        TITLE.wrap(title.printed(), TITLE.em(width - 2 * MARGIN - logo_w - HEAD_GAP), 0, ALL_LINES, mut spans)
+        for i in 0u64..least(spans.len(), MAX_TITLE_LINES) { title_lines.push(spans[i]) }
     }
-    let head = title.len().to_i64() * TITLE_LINE
+    let head = title_lines.len().to_i64() * TITLE_LINE
     if logo_h > head { head = logo_h }
     if head > 0 { head = head + HEAD_GAP }
 
@@ -204,7 +193,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     // The only columns with cells that can take more than one line.
     let tight = [c for c in 0u64..t.cols if t.stats[c].broken || t.stats[c].thin > rooms[c]]
     let l = Layout {
-        width: width, height: height, x: move x, rooms: move rooms, right: move right, looks: move looks, accent: opts.accent, title: move title,
+        width: width, height: height, x: move x, rooms: move rooms, right: move right, looks: move looks, accent: opts.accent, title: move title, title_lines: move title_lines,
         logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], resume: [], pages: [],
     }
     if records > 0 {
@@ -252,7 +241,7 @@ fn lines_of(t: Table, l: Layout, row: u64, tight: [u64], mut spans: Vec<Span>) -
     for c in tight {
         let cell = t.cell(row, c)
         if !l.wraps(t, row, c, cell) { continue }
-        style.wrap(t.text.view_of()[cell.a..cell.b], l.rooms[c], 0, ALL_LINES, mut spans)
+        style.wrap(t.printed(cell), l.rooms[c], 0, ALL_LINES, mut spans)
         if spans.len() > lines { lines = spans.len() }
     }
     lines
@@ -266,7 +255,7 @@ fn push_resume(t: Table, mut l: Layout, row: u64, lines: u64, start: u64, most: 
     for c in 0u64..t.starts[row + 1] - t.starts[row] {
         let cell = t.cell(row, c)
         if !l.wraps(t, row, c, cell) { continue }
-        BODY.wrap(t.text.view_of()[cell.a..cell.b], l.rooms[c], 0, ALL_LINES, mut spans)
+        BODY.wrap(t.printed(cell), l.rooms[c], 0, ALL_LINES, mut spans)
         let k = 1u64
         while start + (k - 1) * most < spans.len() {
             l.resume[base + k * t.cols + c] = spans[start + (k - 1) * most].a
@@ -276,7 +265,7 @@ fn push_resume(t: Table, mut l: Layout, row: u64, lines: u64, start: u64, most: 
 }
 
 /// One line of text, ready to print: where it starts, and how it looks.
-struct PlacedLine { text: [u8], x: i64, y: i64, style: TextStyle, color: Color }
+struct PlacedLine { text: Printed, x: i64, y: i64, style: TextStyle, color: Color }
 
 /// The shape behind a badge, from its bottom left corner.
 @derive(Copy)
@@ -302,9 +291,9 @@ fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
     let top = l.height - MARGIN
     let title: Vec<PlacedLine> = []
     if k == 0 && l.head > 0 {
-        let y = top - (l.head - HEAD_GAP - l.title.len().to_i64() * TITLE_LINE) / 2 - TITLE.size
-        for line in l.title {
-            title.push(PlacedLine { text: line, x: MARGIN, y: y, style: TITLE, color: l.accent.readable() })
+        let y = top - (l.head - HEAD_GAP - l.title_lines.len().to_i64() * TITLE_LINE) / 2 - TITLE.size
+        for line in l.title_lines {
+            title.push(PlacedLine { text: l.title.printed().line(line), x: MARGIN, y: y, style: TITLE, color: l.accent.readable() })
             y = y - TITLE_LINE
         }
         top = top - l.head
@@ -330,7 +319,6 @@ fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
 }
 
 fn place_slice(t: Table, l: Layout, s: Slice, top: i64, mut out: Vec<PlacedLine>, mut pills: Vec<Pill>, mut spans: Vec<Span>) {
-    let text = t.text.view_of()
     let style = if s.row == 0 { HEADER } else { BODY }
     let ink = if s.row == 0 { l.accent.on() } else { INK }
     let base = top - PAD_Y - style.size
@@ -339,25 +327,25 @@ fn place_slice(t: Table, l: Layout, s: Slice, top: i64, mut out: Vec<PlacedLine>
         if cell.a == cell.b { continue }
         let at = if s.from == 0 { 0u64 } else { l.resume[s.resume + c] }
         if at == ENDED { continue }
-        let bytes = text[cell.a..cell.b]
+        let text = t.printed(cell)
         if s.row > 0 && s.from == 0 {
             if l.badge(t, c, cell) is .Some(b) {
                 pills.push(Pill { x: l.x[c] + PAD_X, y: base - (BADGE_H - BADGE.size * 7 / 10) / 2, w: b.1, color: b.0.tint(13) })
-                out.push(PlacedLine { text: bytes, x: l.x[c] + PAD_X + BADGE_PAD, y: base, style: BADGE, color: b.0 })
+                out.push(PlacedLine { text: text, x: l.x[c] + PAD_X + BADGE_PAD, y: base, style: BADGE, color: b.0 })
                 continue
             }
         }
         if cell.width <= l.rooms[c] {
             let color = ink
-            if s.row > 0 && l.looks[c] is .Signed { color = sign_color(bytes) ?? ink }
-            out.push(PlacedLine { text: bytes, x: l.start(c, style.length(cell.width)), y: base, style: style, color: color })
+            if s.row > 0 && l.looks[c] is .Signed { color = sign_color(text) ?? ink }
+            out.push(PlacedLine { text: text, x: l.start(c, style.length(cell.width)), y: base, style: style, color: color })
             continue
         }
-        style.wrap(bytes, l.rooms[c], at, s.to - s.from, mut spans)
+        style.wrap(text, l.rooms[c], at, s.to - s.from, mut spans)
         let y = base
         for span in spans {
-            let line = bytes[span.a..span.b]
-            if line.len() > 0 {
+            let line = text.line(span)
+            if span.a < span.b {
                 out.push(PlacedLine { text: line, x: l.start(c, style.measure(line)), y: y, style: style, color: ink })
             }
             y = y - LINE

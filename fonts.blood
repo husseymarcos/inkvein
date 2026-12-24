@@ -2,7 +2,7 @@ namespace inkvein
 
 /// Glyph widths in 1/1000 em, indexed by WinAnsi byte. The two fonts ship
 /// with every PDF reader, so nothing has to be embedded.
-pub const HELVETICA: [i64; 256] = [
+const HELVETICA: [i64; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
@@ -21,7 +21,7 @@ pub const HELVETICA: [i64; 256] = [
     556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
 ]
 
-pub const HELVETICA_BOLD: [i64; 256] = [
+const HELVETICA_BOLD: [i64; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,

@@ -3,7 +3,7 @@ namespace inkvein
 fn lines(t: str, max: i64) -> Vec<str> fails { std.Malformed } {
     let spans: Vec<Span> = []
     let b = std.bytes.of_str(t)
-    wrap(b, HELVETICA, max, mut spans)
+    BODY.wrap(Printed { bytes: b }, max, 0, ALL_LINES, mut spans)
     let out: Vec<str> = []
     for s in spans { out.push(std.text.from_utf8_slice(b[s.a..s.b])?) }
     out
@@ -13,13 +13,13 @@ fn lines(t: str, max: i64) -> Vec<str> fails { std.Malformed } {
 fn placed(t: Table, l: Layout, k: u64, col: u64) -> Vec<str> fails { std.Malformed } {
     let out: Vec<str> = []
     for line in place_page(t, l, k).lines {
-        if line.x >= l.x[col] && line.x < l.x[col + 1] { out.push(std.text.from_utf8_slice(line.text)?) }
+        if line.x >= l.x[col] && line.x < l.x[col + 1] { out.push(std.text.from_utf8_slice(line.text.bytes)?) }
     }
     out
 }
 
 fn color_of(t: Table, l: Layout, text: str) -> Option<Color> {
-    for line in place_page(t, l, 0).lines { if same(line.text, std.bytes.of_str(text)) { return .Some(line.color) } }
+    for line in place_page(t, l, 0).lines { if same(line.text.bytes, std.bytes.of_str(text)) { return .Some(line.color) } }
     .None
 }
 
@@ -42,18 +42,18 @@ test "finds the delimiter Excel used" {
 
 test "reads UTF-8 and Windows text as the same bytes" {
     let utf = std.bytes.Bytes.new()
-    assert push_win_ansi(mut utf, std.bytes.of_str("Ñandú €5 “x” 漢"), true) == 1
+    assert push_printed(mut utf, std.bytes.of_str("Ñandú €5 “x” 漢"), true) == 1
     let win = std.bytes.Bytes.new()
     let raw: [u8] = [209u8, 'a', 'n', 'd', 250u8, ' ', 128u8, '5', ' ', 147u8, 'x', 148u8, ' ', '?']
-    assert push_win_ansi(mut win, raw, false) == 0
+    assert push_printed(mut win, raw, false) == 0
     assert utf.view_of() == win.view_of()
 }
 
 test "only plain figures are aligned right" {
-    assert is_figure(std.bytes.of_str("$ 1.234,50"))
-    assert is_figure(std.bytes.of_str("-3%"))
-    assert !is_figure(std.bytes.of_str("12 kg"))
-    assert !is_figure(std.bytes.of_str("-"))
+    assert Name.of("$ 1.234,50").printed().is_figure()
+    assert Name.of("-3%").printed().is_figure()
+    assert !Name.of("12 kg").printed().is_figure()
+    assert !Name.of("-").printed().is_figure()
 }
 
 test "columns fill the page and narrow ones keep what they need" {
@@ -117,12 +117,12 @@ test "badge options read a column and its colors" {
 }
 
 test "figures take the color of their sign" {
-    assert sign_color(std.bytes.of_str("+4,5%")) == .Some(GREEN)
-    assert sign_color(std.bytes.of_str("-$ 10")) == .Some(RED)
-    assert sign_color(std.bytes.of_str("0,00%")) == .None
-    assert sign_color(std.bytes.of_str("n/a")) == .None
-    assert sign_color(std.bytes.of_str("2024-01-05")) == .None
-    assert sign_color(std.bytes.of_str("10-")) == .Some(RED)
+    assert sign_color(Name.of("+4,5%").printed()) == .Some(GREEN)
+    assert sign_color(Name.of("-$ 10").printed()) == .Some(RED)
+    assert sign_color(Name.of("0,00%").printed()) == .None
+    assert sign_color(Name.of("n/a").printed()) == .None
+    assert sign_color(Name.of("2024-01-05").printed()) == .None
+    assert sign_color(Name.of("10-").printed()) == .Some(RED)
 }
 
 test "chosen badge colors win and the rest get their own" {

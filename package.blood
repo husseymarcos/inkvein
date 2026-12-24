@@ -1,6 +1,6 @@
 Package {
     name: "inkvein"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "inkvein.main"
     deps: [Dep { name: "csv", source: .Blood }, Dep { name: "image", source: .Blood }]
 }

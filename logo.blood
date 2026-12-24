@@ -20,6 +20,16 @@ const LOGO_PIXELS_H: u32 = (LOGO_H * 300 / 7200).to_u32()
 /// A JPEG up to this size goes in as it came.
 const MAX_JPEG_PIXELS: u32 = 1000
 
+fn inspect_logo(bytes: [u8]) -> (u32, u32) fails { Error } {
+    try {
+        let head = image.inspect(bytes, image.Caps.default())?
+        if head.w == 0 || head.h == 0 { fail image.Error.Malformed }
+        (head.w, head.h)
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.BadLogo
+    }
+}
+
 fn read_logo(bytes: [u8]) -> Logo fails { Error } {
     try { load_logo(bytes)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.BadLogo }
 }
@@ -60,9 +70,9 @@ priv fn load_logo(bytes: [u8]) -> Logo fails { image.Error } {
     Logo {
         w: pic.w,
         h: pic.h,
-        data: std.compress.deflate.deflate_zlib(rgb),
+        data: std.compress.deflate.deflate_zlib_level(rgb, PAGE_LEVEL),
         jpeg: false,
         gray: false,
-        mask: if opaque { [] } else { std.compress.deflate.deflate_zlib(alpha) },
+        mask: if opaque { [] } else { std.compress.deflate.deflate_zlib_level(alpha, PAGE_LEVEL) },
     }
 }

@@ -66,11 +66,14 @@ struct Layout {
     title: Name
     title_lines: Vec<Span>
     logo: Option<Logo>
+    has_logo: bool
     logo_w: i64
     logo_h: i64
     /// Height of the title and logo on the first page, with the gap below.
     head: i64
     header_lines: u64
+    /// When true, every body row is 1 line and `pages[k]` holds `[row_a, row_b)` directly.
+    uniform: bool
     slices: Vec<Slice>
     /// Byte in each cell where a continued slice picks up, so a long cell is
     /// not wrapped again from its start on every page.
@@ -78,14 +81,22 @@ struct Layout {
     pages: Vec<Page>
 }
 
-/// The color and width of a cell's pill, when it is a badge that fits its column.
-fn Layout.badge(l: Layout, t: Table, col: u64, cell: Cell) -> Option<(Color, i64)> {
-    if l.looks[col] is .Badge { names, colors } {
+/// The color, pill tint, and width of a cell's pill, when it is a badge that fits its column.
+@inline(always)
+fn Layout.badge(l: Layout, t: Table, col: u64, cell: Cell) -> Option<(Color, Color, i64)> {
+    if l.looks[col] is .Badge { names, colors, tints, widths, .. } {
         if cell.is_empty() || cell.is_broken() { return .None }
+        let max_w = l.x[col + 1] - l.x[col] - 2 * PAD_X
+        for i in 0u64..names.len() {
+            if t.says(cell, names[i]) {
+                let w = widths[i]
+                if w > max_w { return .None }
+                return .Some((colors[i], tints[i], w))
+            }
+        }
         let w = badge_width(t.printed(cell))
-        if w > l.x[col + 1] - l.x[col] - 2 * PAD_X { return .None }
-        for i in 0u64..names.len() { if t.says(cell, names[i]) { return .Some((colors[i], w)) } }
-        return .Some((GRAY, w))
+        if w > max_w { return .None }
+        return .Some((GRAY, GRAY.tint(13), w))
     }
     .None
 }
@@ -125,19 +136,67 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
 fn line_room(em: i64) -> i64 { if em < 0 { 0 } else { BODY.length(em) + 10 } }
 
 /// Length to leave for the pills of a badge column and for its other cells.
-fn badge_column(t: Table, col: u64) -> i64 {
+fn badge_column(t: Table, col: u64, look: Look) -> i64 {
     let header = t.header()
-    let widest: i64 = if col < header.len() && !header[col].is_empty() { line_room(t.longest_line(header[col])) } else { 0 }
+    let widest: i64 = if col < header.len() {
+        let hc = header.cell(col)
+        if !hc.is_empty() { line_room(t.longest_line(hc)) } else { 0 }
+    } else {
+        0
+    }
+    if look is .Badge { widths, complete, .. } {
+        if complete && !t.columns[col].broken {
+            for w in widths { if w > widest { widest = w } }
+            return widest
+        }
+    }
     for r in 0u64..t.rows() {
         let row = t.row(r)
-        if col >= row.len() || row[col].is_empty() { continue }
-        let w = if row[col].is_broken() { line_room(t.longest_line(row[col])) } else { badge_width(t.printed(row[col])) }
+        if col >= row.len() { continue }
+        let cell = row.cell(col)
+        if cell.is_empty() { continue }
+        let w = if cell.is_broken() { line_room(t.longest_line(cell)) } else { badge_width(row.printed(col)) }
         if w > widest { widest = w }
     }
     widest
 }
 
 fn plan(t: Table, opts: Options) -> Layout fails { Error } {
+    plan_core(t, opts, true, [])?
+}
+
+fn plan_for_render(t: Table, opts: Options) -> Layout needs { std.tasks.Tasks } fails { Error } {
+    let l = plan_setup(t, opts, false)?
+    let tight = [c for c in 0u64..t.columns.len() if t.columns[c].broken || t.columns[c].widest > l.rooms[c]]
+    if tight.len() == 0 || t.rows() < 4096 {
+        paginate(t, mut l, tight, [])
+        return l
+    }
+    let chunk = 2048u64
+    let n_chunks = (t.rows() + chunk - 1) / chunk
+    let indices = [k for k in 0u64..n_chunks]
+    let counts = std.tasks.par_map_dynamic(indices, 1) { k =>
+        let a = k * chunk
+        let b = least(a + chunk, t.rows())
+        let out: Vec<u32> = Vec.with_capacity(b - a)
+        let spans: Vec<Span> = []
+        for r in a..b { out.push(lines_of(t, l, t.row(r), false, tight, mut spans).to_u32()) }
+        out
+    }
+    let row_lines: Vec<u32> = Vec.with_capacity(t.rows())
+    for c in counts { for v in c { row_lines.push(v) } }
+    paginate(t, mut l, tight, row_lines)
+    l
+}
+
+priv fn plan_core(t: Table, opts: Options, decode_logo: bool, row_lines: [u32]) -> Layout fails { Error } {
+    let l = plan_setup(t, opts, decode_logo)?
+    let tight = [c for c in 0u64..t.columns.len() if t.columns[c].broken || t.columns[c].widest > l.rooms[c]]
+    paginate(t, mut l, tight, row_lines)
+    l
+}
+
+priv fn plan_setup(t: Table, opts: Options, decode_logo: bool) -> Layout fails { Error } {
     let looks = looks(t, opts)?
     let (width, height): (i64, i64) = if opts.landscape { (84200, 59500) } else { (59500, 84200) }
     let need: Vec<i64> = []
@@ -146,7 +205,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     for c in 0u64..t.columns.len() {
         let column = t.columns[c]
         let pills = looks[c] is .Badge { .. }
-        need.push((if pills { badge_column(t, c) } else { line_room(column.widest) }) + 2 * PAD_X)
+        need.push((if pills { badge_column(t, c, looks[c]) } else { line_room(column.widest) }) + 2 * PAD_X)
         right.push(column.is_figures() && !pills)
     }
     let x: Vec<i64> = [MARGIN]
@@ -162,17 +221,24 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     }
 
     let logo: Option<Logo> = .None
+    let has_logo = opts.logo.len() > 0
     let logo_w: i64 = 0
     let logo_h: i64 = 0
-    if opts.logo.len() > 0 {
-        let pic = read_logo(opts.logo)?
+    if has_logo {
+        let (pw, ph) = if decode_logo {
+            let pic = read_logo(opts.logo)?
+            let dims = (pic.w, pic.h)
+            logo = .Some(move pic)
+            dims
+        } else {
+            inspect_logo(opts.logo)?
+        }
         logo_h = LOGO_H
-        logo_w = LOGO_H * pic.w.to_i64() / pic.h.to_i64()
+        logo_w = LOGO_H * pw.to_i64() / ph.to_i64()
         if logo_w > LOGO_W {
             logo_w = LOGO_W
-            logo_h = LOGO_W * pic.h.to_i64() / pic.w.to_i64()
+            logo_h = LOGO_W * ph.to_i64() / pw.to_i64()
         }
-        logo = .Some(move pic)
     }
     let title = Name.of(opts.title)
     let title_lines: Vec<Span> = []
@@ -185,20 +251,47 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     if head > 0 { head = head + HEAD_GAP }
 
     let rooms = [BODY.em(x[c + 1] - x[c] - 2 * PAD_X) for c in 0u64..t.columns.len()]
-    // The only columns with cells that can take more than one line.
     let tight = [c for c in 0u64..t.columns.len() if t.columns[c].broken || t.columns[c].widest > rooms[c]]
     let l = Layout {
         width: width, height: height, x: move x, rooms: move rooms, right: move right, looks: move looks, accent: opts.accent, title: move title, title_lines: move title_lines,
-        logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], resume: [], pages: [],
+        logo: move logo, has_logo: has_logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, uniform: false, slices: [], resume: [], pages: [],
     }
     l.header_lines = least(lines_of(t, l, t.header(), true, tight, mut spans), MAX_HEADER_LINES)
+    l
+}
 
-    let full = height - 2 * MARGIN - FOOTER - row_height(l.header_lines)
+priv fn paginate(t: Table, mut l: Layout, tight: [u64], row_lines: [u32]) {
+    let full = l.height - 2 * MARGIN - FOOTER - row_height(l.header_lines)
+    if tight.len() == 0 {
+        l.uniform = true
+        let rh = row_height(1)
+        let per_page = (full / rh).to_u64()
+        let first_room = full - l.head
+        let first_cap = if first_room >= rh { (first_room / rh).to_u64() } else { 0u64 }
+        let total = t.rows()
+        if total == 0 {
+            l.pages.push(Page { a: 0, b: 0 })
+            return
+        }
+        let a = 0u64
+        let b = least(total, first_cap)
+        l.pages.push(Page { a: a, b: b })
+        a = b
+        while a < total {
+            let next = least(total, a + per_page)
+            l.pages.push(Page { a: a, b: next })
+            a = next
+        }
+        return
+    }
+    let spans: Vec<Span> = []
     let most = ((full - 2 * PAD_Y) / LINE).to_u64()
     let left = full - l.head
     let first = 0u64
+    let pre = row_lines.len() == t.rows()
+    l.slices.reserve(t.rows())
     for r in 0u64..t.rows() {
-        let lines = lines_of(t, l, t.row(r), false, tight, mut spans)
+        let lines = if pre { row_lines[r].to_u64() } else { lines_of(t, l, t.row(r), false, tight, mut spans) }
         let from = 0u64
         let resume = l.resume.len()
         // Only the first page can be empty here, with less room than the others.
@@ -220,33 +313,36 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
         }
     }
     l.pages.push(Page { a: first, b: l.slices.len() })
-    l
 }
 
 /// Whether a cell takes more than one line, or might.
+@inline(always)
 fn Layout.wraps(l: Layout, t: Table, header: bool, col: u64, cell: Cell) -> bool {
     !cell.fits(l.rooms[col]) && (header || l.badge(t, col, cell) is .None)
 }
 
-fn lines_of(t: Table, l: Layout, cells: [Cell], header: bool, tight: [u64], mut spans: Vec<Span>) -> u64 {
+fn lines_of(t: Table, l: Layout, cells: RowCells, header: bool, tight: [u64], mut spans: Vec<Span>) -> u64 {
     let lines = 1u64
     let style = if header { HEADER } else { BODY }
     for c in tight {
-        if c >= cells.len() || !l.wraps(t, header, c, cells[c]) { continue }
-        style.wrap(t.printed(cells[c]), l.rooms[c], 0, ALL_LINES, mut spans)
+        if c >= cells.len() { continue }
+        let cell = cells.cell(c)
+        if !l.wraps(t, header, c, cell) { continue }
+        style.wrap(cells.printed(c), l.rooms[c], 0, ALL_LINES, mut spans)
         if spans.len() > lines { lines = spans.len() }
     }
     lines
 }
 
 /// Notes where every cell of a cut row continues, for each of its slices.
-fn push_resume(t: Table, mut l: Layout, cells: [Cell], lines: u64, start: u64, most: u64, mut spans: Vec<Span>) {
+fn push_resume(t: Table, mut l: Layout, cells: RowCells, lines: u64, start: u64, most: u64, mut spans: Vec<Span>) {
     let base = l.resume.len()
     let slices = 1 + (lines - start + most - 1) / most
     for _ in 0u64..slices * t.columns.len() { l.resume.push(ENDED) }
     for c in 0u64..cells.len() {
-        if !l.wraps(t, false, c, cells[c]) { continue }
-        BODY.wrap(t.printed(cells[c]), l.rooms[c], 0, ALL_LINES, mut spans)
+        let cell = cells.cell(c)
+        if !l.wraps(t, false, c, cell) { continue }
+        BODY.wrap(cells.printed(c), l.rooms[c], 0, ALL_LINES, mut spans)
         let k = 1u64
         while start + (k - 1) * most < spans.len() {
             l.resume[base + k * t.columns.len() + c] = spans[start + (k - 1) * most].a
@@ -276,8 +372,7 @@ struct PlacedPage {
     lines: Vec<PlacedLine>
 }
 
-/// Places page `k`. Pages are placed one at a time, as they are drawn: a whole
-/// report of placed lines would take far more memory than the table.
+/// Places page `k`. Used by tests; `draw_page` streams directly without building this struct.
 fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
     let top = l.height - MARGIN
     let title: Vec<PlacedLine> = []
@@ -295,32 +390,42 @@ fn place_page(t: Table, l: Layout, k: u64) -> PlacedPage {
     let h = row_height(l.header_lines)
     place_slice(t, l, t.header(), true, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, mut header, mut pills, mut spans)
     let bar = Stripe { y: top - h, h: h }
-    let lines: Vec<PlacedLine> = Vec.with_capacity((l.pages[k].b - l.pages[k].a) * t.columns.len())
+    let page = l.pages[k]
+    let lines: Vec<PlacedLine> = Vec.with_capacity((page.b - page.a) * t.columns.len())
     let stripes: Vec<Stripe> = []
     let y = top - h
-    for s in l.slices.view_of()[l.pages[k].a..l.pages[k].b] {
-        let h = row_height(s.to - s.from)
-        if s.row % 2 == 1 { stripes.push(Stripe { y: y - h, h: h }) }
-        place_slice(t, l, t.row(s.row), false, s, y, mut lines, mut pills, mut spans)
-        y = y - h
+    if l.uniform {
+        let rh = row_height(1)
+        for r in page.a..page.b {
+            if r % 2 == 1 { stripes.push(Stripe { y: y - rh, h: rh }) }
+            place_slice(t, l, t.row(r), false, Slice { row: r, from: 0, to: 1, resume: 0 }, y, mut lines, mut pills, mut spans)
+            y = y - rh
+        }
+    } else {
+        for s in l.slices.view_of()[page.a..page.b] {
+            let sh = row_height(s.to - s.from)
+            if s.row % 2 == 1 { stripes.push(Stripe { y: y - sh, h: sh }) }
+            place_slice(t, l, t.row(s.row), false, s, y, mut lines, mut pills, mut spans)
+            y = y - sh
+        }
     }
     PlacedPage { title: move title, bar: bar, header: move header, stripes: move stripes, pills: move pills, lines: move lines }
 }
 
 @inline(always)
-fn place_slice(t: Table, l: Layout, cells: [Cell], header: bool, s: Slice, top: i64, mut out: Vec<PlacedLine>, mut pills: Vec<Pill>, mut spans: Vec<Span>) {
+fn place_slice(t: Table, l: Layout, cells: RowCells, header: bool, s: Slice, top: i64, mut out: Vec<PlacedLine>, mut pills: Vec<Pill>, mut spans: Vec<Span>) {
     let style = if header { HEADER } else { BODY }
     let ink = if header { l.accent.on() } else { INK }
     let base = top - PAD_Y - style.size
     for c in 0u64..cells.len() {
-        let cell = cells[c]
+        let cell = cells.cell(c)
         if cell.is_empty() { continue }
         let at = if s.from == 0 { 0u64 } else { l.resume[s.resume + c] }
         if at == ENDED { continue }
-        let text = t.printed(cell)
+        let text = cells.printed(c)
         if !header && s.from == 0 {
             if l.badge(t, c, cell) is .Some(b) {
-                pills.push(Pill { x: l.x[c] + PAD_X, y: base - (BADGE_H - BADGE.size * 7 / 10) / 2, w: b.1, color: b.0.tint(13) })
+                pills.push(Pill { x: l.x[c] + PAD_X, y: base - (BADGE_H - BADGE.size * 7 / 10) / 2, w: b.2, color: b.1 })
                 out.push(PlacedLine { text: text, x: l.x[c] + PAD_X + BADGE_PAD, y: base, style: BADGE, color: b.0 })
                 continue
             }

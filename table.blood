@@ -1,25 +1,49 @@
 namespace inkvein
 
-/// One cell: its bytes in `Table.text`, and its width in 1/1000 em, or
-/// `MULTILINE`. The header is measured in bold.
-@derive(Copy)
-struct Cell { a: u64, b: u64, width: i64 }
+/// Bit 30 of a stored cell width marks cells that contain `(`, `)` or `\`.
+const CELL_ESCAPE_BIT: i32 = 1_073_741_824
+const CELL_WIDTH_MASK: i32 = 1_073_741_823
 
-/// A CSV file read into memory. The first record is the header.
-pub struct Table {
+/// One cell, unpacked from a `Part`: its part index, byte range in `Part.text`,
+/// its width in 1/1000 em (or `MULTILINE`), and whether PDF output must escape it.
+@derive(Copy)
+struct Cell { part: u32, a: u32, b: u32, width: i64, escape: bool }
+
+/// A borrowed view of one record's cells inside a `Part`.
+@derive(Copy)
+struct RowCells {
+    part: u32
+    text: [u8]
+    offsets: [u32]
+    widths: [i32]
+}
+
+/// One contiguous chunk of a parsed CSV file. Keeping chunks separate avoids
+/// copying and shifting every cell on one thread after parallel parsing.
+struct Part {
     text: std.bytes.Bytes
-    cells: Vec<Cell>
-    /// Where each record starts in `cells`, plus one final end.
-    starts: Vec<u64>
-    columns: Vec<Column>
-    /// Lost characters.
-    lost: u64
-    /// The original text of cells that lost characters, by where they start.
+    /// Byte offset of each cell in `text`, plus one final end (`len == widths.len() + 1`).
+    offsets: Vec<u32>
+    /// Width of each cell in 1/1000 em (or `MULTILINE`), with `CELL_ESCAPE_BIT` when needed.
+    widths: Vec<i32>
+    /// Where each record starts in `widths`, plus one final end.
+    starts: Vec<u32>
+    /// The original text of cells in this part that lost characters, by byte offset.
     raws: Vec<Raw>
 }
 
+/// A CSV file read into memory. The first record is the header.
+pub struct Table {
+    parts: Vec<Part>
+    /// Cumulative body-row count before each part, plus total body rows at the end.
+    part_rows: Vec<u64>
+    columns: Vec<Column>
+    /// Lost characters.
+    lost: u64
+}
+
 /// A cell's text as it was in the file.
-struct Raw { a: u64, text: Vec<u8> }
+struct Raw { a: u32, text: Vec<u8> }
 
 /// What is known about a column, gathered while reading it.
 @derive(Copy, Eq)
@@ -44,25 +68,75 @@ fn Cell.is_broken(c: Cell) -> bool { c.width >= MULTILINE }
 /// Whether the cell takes one line in a column with this much room.
 fn Cell.fits(c: Cell, room: i64) -> bool { c.width <= room }
 
+@inline(always)
+fn RowCells.len(r: RowCells) -> u64 { r.widths.len() }
+
+@inline(always)
+fn RowCells.cell(r: RowCells, col: u64) -> Cell {
+    let w = r.widths[col]
+    Cell {
+        part: r.part,
+        a: r.offsets[col],
+        b: r.offsets[col + 1],
+        width: (w & CELL_WIDTH_MASK).to_i64(),
+        escape: (w & CELL_ESCAPE_BIT) != 0,
+    }
+}
+
+@inline(always)
+fn RowCells.printed(r: RowCells, col: u64) -> Printed {
+    Printed { bytes: r.text[r.offsets[col].to_u64()..r.offsets[col + 1].to_u64()] }
+}
+
 /// Rows, without the header.
 pub fn Table.rows(t: Table) -> u64 {
-    if t.starts.len() < 2 { 0 } else { t.starts.len() - 2 }
+    if t.part_rows.len() == 0 { 0 } else { t.part_rows[t.part_rows.len() - 1] }
 }
 
 /// The header's cells. An empty file has none.
-fn Table.header(t: Table) -> [Cell] {
-    let end = if t.starts.len() < 2 { 0u64 } else { t.starts[1] }
-    t.cells.view_of()[0..end]
+fn Table.header(t: Table) -> RowCells {
+    let end = if t.parts[0].starts.len() < 2 { 0u64 } else { t.parts[0].starts[1].to_u64() }
+    RowCells {
+        part: 0u32,
+        text: t.parts[0].text.view_of(),
+        offsets: t.parts[0].offsets.view_of()[0..end + 1],
+        widths: t.parts[0].widths.view_of()[0..end],
+    }
 }
 
 /// The cells of a row, counted from 0. There may be fewer than `columns`.
-fn Table.row(t: Table, row: u64) -> [Cell] { t.cells.view_of()[t.starts[row + 1]..t.starts[row + 2]] }
+@inline(always)
+fn Table.row(t: Table, row: u64) -> RowCells {
+    let pi = 0u64
+    if t.parts.len() > 1 {
+        let low = 0u64
+        let high = t.parts.len()
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if t.part_rows[mid] <= row { low = mid } else { high = mid }
+        }
+        pi = low
+    }
+    let local = row - t.part_rows[pi]
+    let rec = if pi == 0 { local + 1 } else { local }
+    let a = t.parts[pi].starts[rec].to_u64()
+    let b = t.parts[pi].starts[rec + 1].to_u64()
+    RowCells {
+        part: pi.to_u32(),
+        text: t.parts[pi].text.view_of(),
+        offsets: t.parts[pi].offsets.view_of()[a..b + 1],
+        widths: t.parts[pi].widths.view_of()[a..b],
+    }
+}
 
 /// Lost characters in the table and title: the PDF's fonts don't have them, so
 /// they print as `?`.
 pub fn lost_characters(t: Table, title: str) -> u64 { t.lost + Name.of(title).lost }
 
-fn Table.printed(t: Table, cell: Cell) -> Printed { Printed { bytes: t.text.view_of()[cell.a..cell.b] } }
+@inline(always)
+fn Table.printed(t: Table, cell: Cell) -> Printed {
+    Printed { bytes: t.parts[cell.part.to_u64()].text.view_of()[cell.a.to_u64()..cell.b.to_u64()] }
+}
 
 /// Width of the cell's longest line, breaking only where the text does.
 /// Cells with line breaks are measured in bold.
@@ -74,20 +148,24 @@ fn Table.longest_line(t: Table, cell: Cell) -> i64 {
 /// different from each other.
 fn Table.says(t: Table, cell: Cell, name: Name) -> bool {
     if !same(t.printed(cell).bytes, name.text) { return false }
+    let raws = t.parts[cell.part.to_u64()].raws
+    if raws.len() == 0 { return name.raw.len() == 0 }
     let low = 0u64
-    let high = t.raws.len()
+    let high = raws.len()
     while low < high {
         let mid = (low + high) / 2
-        if t.raws[mid].a < cell.a { low = mid + 1 } else { high = mid }
+        if raws[mid].a < cell.a { low = mid + 1 } else { high = mid }
     }
-    if cell.a < cell.b && low < t.raws.len() && t.raws[low].a == cell.a { return same(t.raws[low].text, name.raw) }
+    if cell.a < cell.b && low < raws.len() && raws[low].a == cell.a { return same(raws[low].text, name.raw) }
     name.raw.len() == 0
 }
 
 /// The name that `says` finds in this cell.
 fn Table.name(t: Table, cell: Cell) -> Name {
     let raw: Vec<u8> = []
-    for r in t.raws { if r.a == cell.a && !cell.is_empty() { raw = r.text.clone(); break } }
+    for r in t.parts[cell.part.to_u64()].raws {
+        if r.a == cell.a && !cell.is_empty() { raw = r.text.clone(); break }
+    }
     Name { text: t.printed(cell).bytes.to_vec(), raw: move raw, lost: 0 }
 }
 
@@ -114,10 +192,18 @@ fn sniff_delimiter(data: [u8]) -> u8 {
     if semi > comma && semi >= tab { ';' } else if tab > comma { 9u8 } else { ',' }
 }
 
+struct PartResult {
+    part: Part
+    columns: Vec<Column>
+    lost: u64
+}
+
 pub fn read_csv(data: [u8]) -> Table fails { csv.Error } {
     let opts = csv.Options { delimiter: sniff_delimiter(data) }
     let utf8 = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
-    read_part(data, csv.bom_len(data), opts, utf8, true)?
+    let res = read_part(data, csv.bom_len(data), opts, utf8, true)?
+    let rows = if res.part.starts.len() < 2 { 0u64 } else { res.part.starts.len() - 2 }
+    Table { parts: [move res.part], part_rows: [0u64, rows], columns: move res.columns, lost: res.lost }
 }
 
 /// Smaller files are read on one thread.
@@ -135,66 +221,91 @@ fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { 
     // A part can't tell which line of the file a mistake is on; one thread can.
     let sound = try { csv.index_rows_prefix(data, csv.bom_len(data), 1, opts, true, rows, 0, 0, mut at)?; true } catch { _ => false }
     if !sound || at.len() < 2 { return read_csv(data)? }
-    let utf8 = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
     let numbers = [k for k in 0u64..at.len()]
-    let parts = std.tasks.par_map_dynamic(numbers, 1) { k =>
+    let utf8_parts = std.tasks.par_map_dynamic(numbers, 1) { k =>
+        let end = if k + 1 < at.len() { at[k + 1] } else { data.len() }
+        try { std.bytes.validate_utf8(data[at[k]..end])?; true } catch { std.Malformed { .. } => false }
+    }
+    let utf8 = true
+    for ok in utf8_parts { if !ok { utf8 = false; break } }
+    let results = std.tasks.par_map_dynamic(numbers, 1) { k =>
         let end = if k + 1 < at.len() { at[k + 1] } else { data.len() }
         try { Option.Some(read_part(data[0..end], at[k], opts, utf8, k == 0)?) } catch { _ => Option.None }
     }
-    let bytes = 0u64
-    let cells = 0u64
-    for p in parts {
-        let .Some(t) = p else { return read_csv(data)? }
-        bytes = bytes + t.text.len()
-        cells = cells + t.cells.len()
-    }
-    let out = Table { text: std.bytes.Bytes.with_capacity(bytes), cells: Vec.with_capacity(cells), starts: [0u64], columns: [], lost: 0, raws: [] }
-    for p in parts {
-        let .Some(t) = p else { continue }
+    let parts: Vec<Part> = Vec.with_capacity(results.len())
+    let part_rows: Vec<u64> = Vec.with_capacity(results.len() + 1)
+    let columns: Vec<Column> = []
+    let lost = 0u64
+    let total_rows = 0u64
+    part_rows.push(0u64)
+    results.reverse()
+    let idx = 0u64
+    while results.len() > 0 {
+        let p = try { results.pop()? } catch { std.NotFound => break }
+        let .Some(res) = move p else { return read_csv(data)? }
         // Only blank lines so far: the header is in a later part.
-        if out.starts.len() == 1 && t.starts.len() == 1 { return read_csv(data)? }
-        let shift = out.text.len()
-        let first = out.cells.len()
-        out.text.push_bytes(t.text.view_of())
-        for c in t.cells { out.cells.push(Cell { a: c.a + shift, b: c.b + shift, width: c.width }) }
-        for r in t.raws { out.raws.push(Raw { a: r.a + shift, text: r.text.clone() }) }
-        for i in 1u64..t.starts.len() { out.starts.push(t.starts[i] + first) }
-        for i in 0u64..t.columns.len() {
-            let s = t.columns[i]
-            if i == out.columns.len() { out.columns.push(s); continue }
-            let o = out.columns[i]
-            out.columns[i] = Column { widest: if s.widest > o.widest { s.widest } else { o.widest }, broken: s.broken || o.broken, any: s.any || o.any, figures: s.figures && o.figures }
+        if idx == 0 && res.part.starts.len() == 1 { return read_csv(data)? }
+        let n_recs = res.part.starts.len() - 1
+        let body_rows = if idx == 0 { if n_recs > 0 { n_recs - 1 } else { 0u64 } } else { n_recs }
+        total_rows = total_rows + body_rows
+        part_rows.push(total_rows)
+        for i in 0u64..res.columns.len() {
+            let s = res.columns[i]
+            if i == columns.len() { columns.push(s); continue }
+            let o = columns[i]
+            columns[i] = Column {
+                widest: if s.widest > o.widest { s.widest } else { o.widest },
+                broken: s.broken || o.broken,
+                any: s.any || o.any,
+                figures: s.figures && o.figures,
+            }
         }
-        out.lost = out.lost + t.lost
+        lost = lost + res.lost
+        parts.push(move res.part)
+        idx = idx + 1
     }
-    out
+    Table { parts: move parts, part_rows: move part_rows, columns: move columns, lost: lost }
 }
 
 /// Reads the records from byte `at` on. Only the first part is `headed`: its
 /// first record is the header.
-fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -> Table fails { csv.Error } {
-    let text = std.bytes.Bytes.with_capacity(data.len() - at)
-    let cells: Vec<Cell> = []
-    let starts: Vec<u64> = [0u64]
+fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -> PartResult fails { csv.Error } {
+    let span = data.len() - at
+    let est_rows = if span / 64 > 16 { span / 64 } else { 16u64 }
+    let text = std.bytes.Bytes.with_capacity(span)
+    let offsets: Vec<u32> = Vec.with_capacity(est_rows * 8 + 1)
+    offsets.push(0u32)
+    let widths: Vec<i32> = Vec.with_capacity(est_rows * 8)
+    let starts: Vec<u32> = Vec.with_capacity(est_rows + 1)
+    starts.push(0u32)
     let columns: Vec<Column> = []
     let lost = 0u64
     let raws: Vec<Raw> = []
     let cur = csv.Cursor.new(at, 1)
-    let rec = csv.OwnedRecord.new()
-    while cur.next_record(data, opts, mut rec)? is .Some(row) {
+    let spans: Vec<csv.FieldSpan> = []
+    let scratch = std.bytes.Bytes.new()
+    while cur.next_row(data, opts, mut spans)? is .Some(row) {
         if row.fields == 0 { continue }
         let header = headed && starts.len() == 1
         let style = if header { HEADER } else { BODY }
-        while columns.len() < rec.len() { columns.push(Column { widest: -1, broken: false, any: false, figures: true }) }
-        for i in 0u64..rec.len() {
+        while columns.len() < spans.len() { columns.push(Column { widest: -1, broken: false, any: false, figures: true }) }
+        for i in 0u64..spans.len() {
             let a = text.len()
-            let field = rec.field(i)
+            let sp = spans[i]
+            let field = if sp.quoting == .Escaped {
+                csv.unescape_into(data, opts, sp.start, sp.end, mut scratch)
+                scratch.view_of()
+            } else {
+                sp.slice(data)
+            }
             let added = style.push(mut text, field, utf8)
             let width = added.width
-            if added.lost > 0 { raws.push(Raw { a: a, text: field.to_vec() }) }
+            if added.lost > 0 { raws.push(Raw { a: a.to_u32(), text: field.to_vec() }) }
             lost = lost + added.lost
             let b = text.len()
-            cells.push(Cell { a: a, b: b, width: width })
+            offsets.push(b.to_u32())
+            let stored = width.to_i32() | (if added.escape { CELL_ESCAPE_BIT } else { 0i32 })
+            widths.push(stored)
             if a == b { continue }
             let s = columns[i]
             let shown = Printed { bytes: text.view_of()[a..b] }
@@ -210,7 +321,11 @@ fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -
             }
             columns[i] = s
         }
-        starts.push(cells.len())
+        starts.push(widths.len().to_u32())
     }
-    Table { text: move text, cells: move cells, starts: move starts, columns: move columns, lost: lost, raws: move raws }
+    PartResult {
+        part: Part { text: move text, offsets: move offsets, widths: move widths, starts: move starts, raws: move raws },
+        columns: move columns,
+        lost: lost,
+    }
 }

@@ -90,7 +90,13 @@ enum Look {
     Plain
     /// Green above zero, red below.
     Signed
-    Badge { names: Vec<Name>, colors: Vec<Color> }
+    Badge {
+        names: Vec<Name>
+        colors: Vec<Color>
+        tints: Vec<Color>
+        widths: Vec<i64>
+        complete: bool
+    }
 }
 
 /// Values past this many share one color, so a column of unique values stays fast.
@@ -99,7 +105,7 @@ const MAX_BADGE_COLORS: u64 = 64
 fn find_column(t: Table, name: str) -> u64 fails { Error } {
     let want = Name.of(name)
     let header = t.header()
-    for c in 0u64..header.len() { if t.says(header[c], want) { return c } }
+    for c in 0u64..header.len() { if t.says(header.cell(c), want) { return c } }
     fail Error.NoColumn { name: name.clone() }
 }
 
@@ -115,24 +121,39 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
         let c = find_column(t, b.column)?
         let names: Vec<Name> = []
         let colors: Vec<Color> = []
+        let tints: Vec<Color> = []
+        let widths: Vec<i64> = []
         for pair in b.colors {
-            names.push(Name.of(pair.0))
-            colors.push(pair.1.readable())
+            let n = Name.of(pair.0)
+            let col = pair.1.readable()
+            widths.push(badge_width(n.printed()))
+            names.push(move n)
+            colors.push(col)
+            tints.push(col.tint(13))
         }
         let next = 0u64
+        let complete = true
         for r in 0u64..t.rows() {
-            if names.len() >= MAX_BADGE_COLORS { break }
+            if names.len() >= MAX_BADGE_COLORS {
+                complete = false
+                break
+            }
             let row = t.row(r)
-            if c >= row.len() || row[c].is_empty() { continue }
-            let cell = row[c]
+            if c >= row.len() { continue }
+            let cell = row.cell(c)
+            if cell.is_empty() { continue }
             let known = false
             for n in names { if t.says(cell, n) { known = true; break } }
             if known { continue }
-            names.push(t.name(cell))
-            colors.push(palette[next % palette.len()])
+            let n = t.name(cell)
+            let col = palette[next % palette.len()]
+            widths.push(badge_width(n.printed()))
+            names.push(move n)
+            colors.push(col)
+            tints.push(col.tint(13))
             next = next + 1
         }
-        out[c] = Look.Badge { names: move names, colors: move colors }
+        out[c] = Look.Badge { names: move names, colors: move colors, tints: move tints, widths: move widths, complete: complete }
     }
     out
 }

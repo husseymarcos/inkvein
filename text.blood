@@ -79,7 +79,7 @@ struct Span { a: u64, b: u64 }
 /// Splits `t` into lines at most `max` wide (1/1000 em), at spaces when it
 /// can and inside a word when the word alone is too wide. Gives up to `limit`
 /// lines, from the one starting at `at`.
-priv fn wrap_part(t: [u8], font: [i64], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
+priv fn wrap_part(t: [u8], font: [u16], max: i64, at: u64, limit: u64, mut out: Vec<Span>) {
     out.clear()
     let start = at
     let space = at
@@ -96,7 +96,7 @@ priv fn wrap_part(t: [u8], font: [i64], max: i64, at: u64, limit: u64, mut out: 
             w = 0
             continue
         }
-        let cw = font[c.to_u64()]
+        let cw = font[c.to_u64()].to_i64()
         if w + cw > max && i > start {
             if c == 32u8 {
                 out.push(Span { a: start, b: i })
@@ -156,10 +156,10 @@ fn TextStyle.longest_line(s: TextStyle, t: Printed) -> i64 {
 /// The width of text with a line break of its own.
 const MULTILINE: i64 = 1_000_000_000
 
-/// What `TextStyle.push` added: its width in 1/1000 em, or `MULTILINE`, and
-/// how many characters it lost.
+/// What `TextStyle.push` added: its width in 1/1000 em, or `MULTILINE`,
+/// how many characters it lost, and whether it has `(`, `)` or `\`.
 @derive(Copy)
-struct Added { width: i64, lost: u64 }
+struct Added { width: i64, lost: u64, escape: bool }
 
 /// Appends `src` as printed text and measures it on the way.
 @inline(always)
@@ -167,13 +167,20 @@ fn TextStyle.push(s: TextStyle, mut out: std.bytes.Bytes, src: [u8], utf8: bool)
     let plain = if s.bold { ascii_width(src, HELVETICA_BOLD) } else { ascii_width(src, HELVETICA) }
     if plain >= 0 {
         out.push_bytes(src)
-        return Added { width: plain, lost: 0 }
+        let esc = (plain & ASCII_ESCAPE_BIT) != 0
+        return Added { width: plain & ASCII_WIDTH_MASK, lost: 0, escape: esc }
     }
     let a = out.len()
     let lost = push_printed(mut out, src, utf8)
     let t = Printed { bytes: out.view_of()[a..out.len()] }
-    for c in t.bytes { if c == 10u8 { return Added { width: MULTILINE, lost: lost } } }
-    Added { width: s.width(t), lost: lost }
+    let esc = false
+    let broken = false
+    for c in t.bytes {
+        if c == 10u8 { broken = true }
+        if c == '(' || c == ')' || c == 92u8 { esc = true }
+    }
+    if broken { return Added { width: MULTILINE, lost: lost, escape: esc } }
+    Added { width: s.width(t), lost: lost, escape: esc }
 }
 
 /// A width in 1/1000 em as a length on the page.
@@ -182,21 +189,27 @@ fn TextStyle.length(s: TextStyle, em: i64) -> i64 { em * s.size / 1000 }
 /// A length on the page as a width in 1/1000 em.
 fn TextStyle.em(s: TextStyle, length: i64) -> i64 { length * 1000 / s.size }
 
-priv fn text_width(t: [u8], font: [i64]) -> i64 {
+priv fn text_width(t: [u8], font: [u16]) -> i64 {
     let w: i64 = 0
-    for c in t { w = w + font[c.to_u64()] }
+    for c in t { w = w + font[c.to_u64()].to_i64() }
     w
 }
 
+const ASCII_ESCAPE_BIT: i64 = 0x4000_0000_0000_0000
+const ASCII_WIDTH_MASK: i64 = 0x3fff_ffff_ffff_ffff
+
 /// Width of text that is all printable ASCII, the same bytes in WinAnsi, or -1.
+/// Bit 62 is set when the text contains `(`, `)` or `\`.
 @overflow(wrap)
-fn ascii_width(t: [u8], font: [i64]) -> i64 {
+fn ascii_width(t: [u8], font: [u16]) -> i64 {
     let w: i64 = 0
+    let esc: i64 = 0
     for c in t {
         if c < 32u8 || c > 126u8 { return -1 }
-        w = w + font[c.to_u64()]
+        if c == '(' || c == ')' || c == 92u8 { esc = ASCII_ESCAPE_BIT }
+        w = w + font[c.to_u64()].to_i64()
     }
-    w
+    w | esc
 }
 
 const EURO: u8 = 128u8

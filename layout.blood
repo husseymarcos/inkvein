@@ -56,6 +56,8 @@ struct Layout {
     height: i64
     /// Left edge of each column, plus the right edge of the last.
     x: Vec<i64>
+    /// What `room` gives, for each column.
+    rooms: Vec<i64>
     right: Vec<bool>
     looks: Vec<Look>
     title: Vec<Vec<u8>>
@@ -139,32 +141,31 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     let right: Vec<bool> = []
     let spans: Vec<Span> = []
     for c in 0u64..t.cols {
-        let widest: i64 = 0
-        let figures = true
-        let any = false
-        for r in 0u64..records {
-            let cell = t.cell(r, c)
-            if cell.a == cell.b { continue }
-            let bytes = text[cell.a..cell.b]
-            let w = cell.width
-            if w >= MULTILINE {
-                w = 0
-                wrap(bytes, HELVETICA_BOLD, MULTILINE, mut spans)
-                for s in spans {
-                    let lw = text_width(bytes[s.a..s.b], HELVETICA_BOLD)
-                    if lw > w { w = lw }
+        let stat = t.stats[c]
+        let widest: i64 = if stat.thin < 0 { 0 } else { stat.thin * SIZE / 1000 + 10 }
+        let pills = looks[c] is .Badge { .. }
+        if pills || stat.broken {
+            widest = 0
+            for r in 0u64..records {
+                let cell = t.cell(r, c)
+                if cell.a == cell.b { continue }
+                let bytes = text[cell.a..cell.b]
+                let w = cell.width
+                if w >= MULTILINE {
+                    w = 0
+                    wrap(bytes, HELVETICA_BOLD, MULTILINE, mut spans)
+                    for s in spans {
+                        let lw = text_width(bytes[s.a..s.b], HELVETICA_BOLD)
+                        if lw > w { w = lw }
+                    }
                 }
-            }
-            w = w * SIZE / 1000 + 10
-            if r > 0 && looks[c] is .Badge { .. } { w = badge_width(bytes) }
-            if w > widest { widest = w }
-            if r > 0 {
-                any = true
-                if figures && !is_figure(bytes) { figures = false }
+                w = w * SIZE / 1000 + 10
+                if r > 0 && pills { w = badge_width(bytes) }
+                if w > widest { widest = w }
             }
         }
         need.push(widest + 2 * PAD_X)
-        right.push(any && figures && !(looks[c] is .Badge { .. }))
+        right.push(stat.any && stat.figures && !pills)
     }
     let x: Vec<i64> = [MARGIN]
     let at = MARGIN
@@ -197,12 +198,15 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     if head > 0 { head = head + HEAD_GAP }
 
     let l = Layout {
-        width: width, height: height, x: move x, right: move right, looks: move looks, title: move title,
+        width: width, height: height, x: move x, rooms: [], right: move right, looks: move looks, title: move title,
         logo: move logo, logo_w: logo_w, logo_h: logo_h, head: head, header_lines: 1, slices: [], resume: [], pages: [],
     }
     let room = [l.room(c) for c in 0u64..t.cols]
+    l.rooms = room.clone()
+    // The only columns with cells that can take more than one line.
+    let tight = [c for c in 0u64..t.cols if t.stats[c].broken || t.stats[c].thin > room[c]]
     if records > 0 {
-        l.header_lines = least(lines_of(t, l, 0, room, HELVETICA_BOLD, mut spans), MAX_HEADER_LINES)
+        l.header_lines = least(lines_of(t, l, 0, tight, room, HELVETICA_BOLD, mut spans), MAX_HEADER_LINES)
     }
 
     let full = height - 2 * MARGIN - FOOTER - row_height(l.header_lines)
@@ -210,7 +214,7 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     let left = full - l.head
     let first = 0u64
     for r in 1u64..records {
-        let lines = lines_of(t, l, r, room, HELVETICA, mut spans)
+        let lines = lines_of(t, l, r, tight, room, HELVETICA, mut spans)
         let from = 0u64
         let resume = l.resume.len()
         if lines > most { push_resume(t, mut l, r, room, lines, most, mut spans) }
@@ -231,10 +235,10 @@ fn plan(t: Table, opts: Options) -> Layout fails { Error } {
     l
 }
 
-fn lines_of(t: Table, l: Layout, row: u64, room: [i64], font: [i64], mut spans: Vec<Span>) -> u64 {
+fn lines_of(t: Table, l: Layout, row: u64, tight: [u64], room: [i64], font: [i64], mut spans: Vec<Span>) -> u64 {
     let lines = 1u64
     let text = t.text.view_of()
-    for c in 0u64..t.starts[row + 1] - t.starts[row] {
+    for c in tight {
         let cell = t.cell(row, c)
         if cell.width <= room[c] { continue }
         if row > 0 && l.badge(c, text[cell.a..cell.b]) is .Some(_) { continue }

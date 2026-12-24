@@ -176,3 +176,42 @@ test "a cut row picks every cell up where the last page left it" {
     }
     assert continued > 2
 }
+
+test "reading on every thread gives the same table" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("\u{feff}id,note,amount\n")
+        for i in 0u64..60u64 {
+            text.push_u64(i)
+            text.push_str(if i % 7 == 0 { ",\"Ñandú, \"\"x\"\"\n(漢)\"," } else if i % 5 == 0 { "\n\n" } else { ",plain text," })
+            if i % 3 == 0 { text.push_str("-1.50") }
+            text.push_byte(10u8)
+        }
+        let a = read_csv(text.view_of())?
+        let b = read_parts(text.view_of(), 7)?
+        assert a.rows() > 60
+        assert a.text.view_of() == b.text.view_of()
+        assert a.starts == b.starts
+        assert a.cols == b.cols
+        assert a.lost == b.lost
+        assert a.cells.len() == b.cells.len()
+        for i in 0u64..a.cells.len() {
+            let (x, y) = (a.cells[i], b.cells[i])
+            assert x.a == y.a && x.b == y.b && x.width == y.width
+        }
+        for i in 0u64..a.stats.len() {
+            let (x, y) = (a.stats[i], b.stats[i])
+            assert x.thin == y.thin && x.broken == y.broken && x.any == y.any && x.figures == y.figures
+        }
+    }
+}
+
+test "a mistake late in a big file keeps its line number" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = std.bytes.Bytes.new()
+        for _ in 0u64..50u64 { text.push_str("abc,def\n") }
+        text.push_str("\"never closed\n")
+        let at = try { read_parts(text.view_of(), 7)?; 0u64 } catch { csv.Error.UnclosedQuote { line, .. } => line, _ => 1u64 }
+        assert at == 51
+    }
+}

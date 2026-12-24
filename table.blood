@@ -14,8 +14,21 @@ pub struct Table {
     /// Where each record starts in `cells`, plus one final end.
     starts: Vec<u64>
     cols: u64
+    stats: Vec<Stat>
     /// Characters the built-in fonts can't show, printed as `?`.
     pub lost: u64
+}
+
+/// What `plan` needs to know about a column, gathered while reading it.
+@derive(Copy)
+struct Stat {
+    /// Widest single-line cell, header included, or -1.
+    thin: i64
+    /// Some cell has a line break.
+    broken: bool
+    /// Body cells: whether there are any, and whether all are figures.
+    any: bool
+    figures: bool
 }
 
 /// Body rows, without the header.
@@ -46,31 +59,114 @@ pub fn sniff_delimiter(data: [u8]) -> u8 {
     if semi > comma && semi >= tab { ';' } else if tab > comma { 9u8 } else { ',' }
 }
 
+/// Width of text that is all printable ASCII, the same bytes in WinAnsi, or -1.
+@overflow(wrap)
+fn ascii_width(t: [u8], font: [i64]) -> i64 {
+    let w: i64 = 0
+    for c in t {
+        if c < 32u8 || c > 126u8 { return -1 }
+        w = w + font[c.to_u64()]
+    }
+    w
+}
+
 pub fn read_csv(data: [u8]) -> Table fails { csv.Error } {
     let opts = csv.Options { delimiter: sniff_delimiter(data) }
     let utf8 = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
-    let text = std.bytes.Bytes.with_capacity(data.len())
+    read_part(data, csv.bom_len(data), opts, utf8, true)?
+}
+
+/// Smaller files are read on one thread.
+const PARALLEL_BYTES: u64 = 262_144
+const PART_ROWS: u64 = 4096
+
+/// `read_csv` on every thread, with the same result.
+fn read_csv_parallel(data: [u8]) -> Table needs { std.tasks.Tasks } fails { csv.Error } {
+    if data.len() < PARALLEL_BYTES { read_csv(data)? } else { read_parts(data, PART_ROWS)? }
+}
+
+fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { csv.Error } {
+    let opts = csv.Options { delimiter: sniff_delimiter(data) }
+    let at: Vec<u64> = []
+    // A part can't tell which line of the file a mistake is on; one thread can.
+    let sound = try { csv.index_rows_prefix(data, csv.bom_len(data), 1, opts, true, rows, 0, 0, mut at)?; true } catch { _ => false }
+    if !sound || at.len() < 2 { return read_csv(data)? }
+    let utf8 = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
+    let numbers = [k for k in 0u64..at.len()]
+    let parts = std.tasks.par_map_dynamic(numbers, 1) { k =>
+        let end = if k + 1 < at.len() { at[k + 1] } else { data.len() }
+        try { Option.Some(read_part(data[0..end], at[k], opts, utf8, k == 0)?) } catch { _ => Option.None }
+    }
+    let bytes = 0u64
+    let cells = 0u64
+    for p in parts {
+        let .Some(t) = p else { return read_csv(data)? }
+        bytes = bytes + t.text.len()
+        cells = cells + t.cells.len()
+    }
+    let out = Table { text: std.bytes.Bytes.with_capacity(bytes), cells: Vec.with_capacity(cells), starts: [0u64], cols: 0, stats: [], lost: 0 }
+    for p in parts {
+        let .Some(t) = p else { continue }
+        // Only blank lines so far: the header is in a later part.
+        if out.starts.len() == 1 && t.starts.len() == 1 { return read_csv(data)? }
+        let shift = out.text.len()
+        let first = out.cells.len()
+        out.text.push_bytes(t.text.view_of())
+        for c in t.cells { out.cells.push(Cell { a: c.a + shift, b: c.b + shift, width: c.width }) }
+        for i in 1u64..t.starts.len() { out.starts.push(t.starts[i] + first) }
+        for i in 0u64..t.stats.len() {
+            let s = t.stats[i]
+            if i == out.stats.len() { out.stats.push(s); continue }
+            let o = out.stats[i]
+            out.stats[i] = Stat { thin: if s.thin > o.thin { s.thin } else { o.thin }, broken: s.broken || o.broken, any: s.any || o.any, figures: s.figures && o.figures }
+        }
+        if t.cols > out.cols { out.cols = t.cols }
+        out.lost = out.lost + t.lost
+    }
+    out
+}
+
+/// Reads the records from byte `at` on. Only the first part is `headed`: its
+/// first record is the header.
+fn read_part(data: [u8], at: u64, opts: csv.Options, utf8: bool, headed: bool) -> Table fails { csv.Error } {
+    let text = std.bytes.Bytes.with_capacity(data.len() - at)
     let cells: Vec<Cell> = []
     let starts: Vec<u64> = [0u64]
-    let cols = 0u64
+    let stats: Vec<Stat> = []
     let lost = 0u64
-    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let cur = csv.Cursor.new(at, 1)
     let rec = csv.OwnedRecord.new()
     while cur.next_record(data, opts, mut rec)? is .Some(row) {
         if row.fields == 0 { continue }
-        let font: [i64] = if starts.len() == 1 { HELVETICA_BOLD } else { HELVETICA }
+        let header = headed && starts.len() == 1
+        let font: [i64] = if header { HELVETICA_BOLD } else { HELVETICA }
+        while stats.len() < rec.len() { stats.push(Stat { thin: -1, broken: false, any: false, figures: true }) }
         for i in 0u64..rec.len() {
             let a = text.len()
-            lost = lost + push_win_ansi(mut text, rec.field(i), utf8)
-            let b = text.len()
-            let width: i64 = 0
-            for c in text.view_of()[a..b] {
-                if c == 10u8 { width = MULTILINE } else { width = width + font[c.to_u64()] }
+            let field = rec.field(i)
+            let width = ascii_width(field, font)
+            if width >= 0 {
+                text.push_bytes(field)
+            } else {
+                lost = lost + push_win_ansi(mut text, field, utf8)
+                width = 0
+                for c in text.view_of()[a..text.len()] {
+                    if c == 10u8 { width = MULTILINE } else { width = width + font[c.to_u64()] }
+                }
             }
+            let b = text.len()
             cells.push(Cell { a: a, b: b, width: width })
+            if a == b { continue }
+            let s = stats[i]
+            if width >= MULTILINE { s.broken = true } else if width > s.thin { s.thin = width }
+            if !header {
+                s.any = true
+                if s.figures && !is_figure(text.view_of()[a..b]) { s.figures = false }
+            }
+            stats[i] = s
         }
-        if rec.len() > cols { cols = rec.len() }
         starts.push(cells.len())
     }
-    Table { text: move text, cells: move cells, starts: move starts, cols: cols, lost: lost }
+    let cols = stats.len()
+    Table { text: move text, cells: move cells, starts: move starts, cols: cols, stats: move stats, lost: lost }
 }

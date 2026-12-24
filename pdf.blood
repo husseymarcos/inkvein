@@ -42,46 +42,54 @@ fn rect(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, h: i64) {
     o.push_str("re f\n")
 }
 
-fn fill(mut o: std.bytes.Bytes, c: Color) {
+fn rgb(mut o: std.bytes.Bytes, c: Color) {
     num(mut o, c.r.to_i64() * 100 / 255)
     num(mut o, c.g.to_i64() * 100 / 255)
     num(mut o, c.b.to_i64() * 100 / 255)
+}
+
+fn fill(mut o: std.bytes.Bytes, c: Color) {
+    rgb(mut o, c)
     o.push_str("rg\n")
 }
 
-/// A rectangle with half-circle ends.
-fn pill(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, h: i64) {
-    let r = h / 2
-    let k = r * 5523 / 10000
-    let a = x + r
-    let b = x + w - r
-    for v in [a, y] { num(mut o, v) }
+/// A rectangle with half-circle ends: a thick line with round caps. `draw_page`
+/// sets the thickness and caps.
+fn pill(mut o: std.bytes.Bytes, x: i64, y: i64, w: i64, c: Color) {
+    rgb(mut o, c)
+    o.push_str("RG ")
+    num(mut o, x + BADGE_H / 2)
+    num(mut o, y + BADGE_H / 2)
     o.push_str("m ")
-    for v in [b, y] { num(mut o, v) }
-    o.push_str("l ")
-    for v in [b + k, y, x + w, y + r - k, x + w, y + r] { num(mut o, v) }
-    o.push_str("c ")
-    for v in [x + w, y + r + k, b + k, y + h, b, y + h] { num(mut o, v) }
-    o.push_str("c ")
-    for v in [a, y + h] { num(mut o, v) }
-    o.push_str("l ")
-    for v in [a - k, y + h, x, y + r + k, x, y + r] { num(mut o, v) }
-    o.push_str("c ")
-    for v in [x, y + r - k, a - k, y, a, y] { num(mut o, v) }
-    o.push_str("c f\n")
+    num(mut o, x + w - BADGE_H / 2)
+    num(mut o, y + BADGE_H / 2)
+    o.push_str("l S\n")
 }
 
+/// Where the last text in a text block started. PDF places text relative to it.
+struct Pen { x: i64, y: i64 }
+
 /// Shows `t` at an absolute position, inside a text block.
-fn show(mut o: std.bytes.Bytes, t: [u8], x: i64, y: i64) {
-    o.push_str("1 0 0 1 ")
-    num(mut o, x)
-    num(mut o, y)
-    o.push_str("Tm (")
-    for c in t {
-        if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
-        o.push_byte(c)
+fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: [u8], x: i64, y: i64) {
+    num(mut o, x - pen.x)
+    num(mut o, y - pen.y)
+    pen.x = x
+    pen.y = y
+    o.push_str("Td(")
+    if needs_escape(t) {
+        for c in t {
+            if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
+            o.push_byte(c)
+        }
+    } else {
+        o.push_bytes(t)
     }
-    o.push_str(") Tj\n")
+    o.push_str(")Tj\n")
+}
+
+fn needs_escape(t: [u8]) -> bool {
+    for c in t { if c == '(' || c == ')' || c == 92u8 { return true } }
+    false
 }
 
 fn draw_page(t: Table, l: Layout, accent: Color, k: u64) -> std.bytes.Bytes {
@@ -100,12 +108,13 @@ fn draw_page(t: Table, l: Layout, accent: Color, k: u64) -> std.bytes.Bytes {
             num(mut o, top - (block + l.logo_h) / 2)
             o.push_str("cm /L Do Q\n")
         }
+        let pen = Pen { x: 0, y: 0 }
         o.push_str("BT ")
         fill(mut o, accent.readable())
         o.push_str("/B 16 Tf ")
         let y = top - (block - l.title.len().to_i64() * TITLE_LINE) / 2 - TITLE_SIZE
         for line in l.title {
-            show(mut o, line, MARGIN, y)
+            show(mut o, mut pen, line, MARGIN, y)
             y = y - TITLE_LINE
         }
         o.push_str("ET\n")
@@ -122,22 +131,30 @@ fn draw_page(t: Table, l: Layout, accent: Color, k: u64) -> std.bytes.Bytes {
         y = y - h
     }
 
-    y = top - head
-    for s in l.slices.view_of()[page.a..page.b] {
-        if s.from == 0 { draw_pills(mut o, t, l, s.row, y) }
-        y = y - row_height(s.to - s.from)
+    let badges = false
+    for look in l.looks { if look is .Badge { .. } { badges = true } }
+    if badges {
+        o.push_str("1 J ")
+        num(mut o, BADGE_H)
+        o.push_str("w\n")
+        y = top - head
+        for s in l.slices.view_of()[page.a..page.b] {
+            if s.from == 0 { draw_pills(mut o, t, l, s.row, y) }
+            y = y - row_height(s.to - s.from)
+        }
     }
 
     let spans: Vec<Span> = []
+    let pen = Pen { x: 0, y: 0 }
     o.push_str("BT ")
     fill(mut o, accent.on())
     o.push_str("/B 8.5 Tf ")
-    draw_row(mut o, t, l, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, HELVETICA_BOLD, mut spans)
+    draw_row(mut o, mut pen, t, l, Slice { row: 0, from: 0, to: l.header_lines, resume: 0 }, top, HELVETICA_BOLD, mut spans)
     fill(mut o, INK)
     o.push_str("/R 8.5 Tf ")
     y = top - head
     for s in l.slices.view_of()[page.a..page.b] {
-        draw_row(mut o, t, l, s, y, HELVETICA, mut spans)
+        draw_row(mut o, mut pen, t, l, s, y, HELVETICA, mut spans)
         y = y - row_height(s.to - s.from)
     }
     let label = std.bytes.Bytes.new()
@@ -145,7 +162,7 @@ fn draw_page(t: Table, l: Layout, accent: Color, k: u64) -> std.bytes.Bytes {
     label.push_str(" / ")
     label.push_u64(l.pages.len())
     o.push_str("0.36 0.42 0.52 rg ")
-    show(mut o, label.view_of(), l.width - MARGIN - text_width(label.view_of(), HELVETICA) * SIZE / 1000, MARGIN)
+    show(mut o, mut pen, label.view_of(), l.width - MARGIN - text_width(label.view_of(), HELVETICA) * SIZE / 1000, MARGIN)
     o.push_str("ET\n")
     o
 }
@@ -155,13 +172,12 @@ fn draw_pills(mut o: std.bytes.Bytes, t: Table, l: Layout, row: u64, top: i64) {
         if !(l.looks[c] is .Badge { .. }) { continue }
         let cell = t.cell(row, c)
         if l.badge(c, t.text.view_of()[cell.a..cell.b]) is .Some(b) {
-            fill(mut o, b.0.tint(13))
-            pill(mut o, l.x[c] + PAD_X, top - PAD_Y - SIZE - (BADGE_H - BADGE_SIZE * 7 / 10) / 2, b.1, BADGE_H)
+            pill(mut o, l.x[c] + PAD_X, top - PAD_Y - SIZE - (BADGE_H - BADGE_SIZE * 7 / 10) / 2, b.1, b.0.tint(13))
         }
     }
 }
 
-fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, font: [i64], mut spans: Vec<Span>) {
+fn draw_row(mut o: std.bytes.Bytes, mut pen: Pen, t: Table, l: Layout, s: Slice, top: i64, font: [i64], mut spans: Vec<Span>) {
     if t.starts.len() < 2 { return }
     let text = t.text.view_of()
     for c in 0u64..t.starts[s.row + 1] - t.starts[s.row] {
@@ -174,38 +190,38 @@ fn draw_row(mut o: std.bytes.Bytes, t: Table, l: Layout, s: Slice, top: i64, fon
             if l.badge(c, bytes) is .Some(b) {
                 fill(mut o, b.0)
                 o.push_str("/B 7.5 Tf ")
-                show(mut o, bytes, l.x[c] + PAD_X + BADGE_PAD, top - PAD_Y - SIZE)
+                show(mut o, mut pen, bytes, l.x[c] + PAD_X + BADGE_PAD, top - PAD_Y - SIZE)
                 fill(mut o, INK)
                 o.push_str("/R 8.5 Tf ")
                 continue
             }
-            if l.looks[c] is .Signed && cell.width <= l.room(c) {
+            if l.looks[c] is .Signed && cell.width <= l.rooms[c] {
                 if sign_color(bytes) is .Some(color) {
                     fill(mut o, color)
-                    place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE)
+                    place(mut o, mut pen, bytes, cell.width, l, c, top - PAD_Y - SIZE)
                     fill(mut o, INK)
                     continue
                 }
             }
         }
-        if cell.width <= l.room(c) {
-            place(mut o, bytes, cell.width, l, c, top - PAD_Y - SIZE)
+        if cell.width <= l.rooms[c] {
+            place(mut o, mut pen, bytes, cell.width, l, c, top - PAD_Y - SIZE)
             continue
         }
-        wrap_part(bytes, font, l.room(c), at, s.to - s.from, mut spans)
+        wrap_part(bytes, font, l.rooms[c], at, s.to - s.from, mut spans)
         let y = top - PAD_Y - SIZE
         for span in spans {
             let line = bytes[span.a..span.b]
-            place(mut o, line, text_width(line, font), l, c, y)
+            place(mut o, mut pen, line, text_width(line, font), l, c, y)
             y = y - LINE
         }
     }
 }
 
-fn place(mut o: std.bytes.Bytes, line: [u8], width: i64, l: Layout, col: u64, y: i64) {
+fn place(mut o: std.bytes.Bytes, mut pen: Pen, line: [u8], width: i64, l: Layout, col: u64, y: i64) {
     if line.len() == 0 { return }
     let x = if l.right[col] { l.x[col + 1] - PAD_X - width * SIZE / 1000 } else { l.x[col] + PAD_X }
-    show(mut o, line, x, y)
+    show(mut o, mut pen, line, x, y)
 }
 
 fn begin(mut o: std.bytes.Bytes, mut at: Vec<u64>) {

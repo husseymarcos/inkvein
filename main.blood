@@ -86,15 +86,24 @@ pub fn main() -> u8 {
         }
         if output.is_empty() { output = if input == "-" { "out.pdf" } else { "$input.pdf" } }
         try {
-            let data = if input == "-" {
+            let t = if input == "-" {
                 let b = std.bytes.Bytes.new()
                 while std.sys.Stdio.read_in(mut b)? > 0 {}
-                std.bytes.Bytes.into_vec(move b)
+                read_csv_parallel(b.view_of())?
             } else {
-                std.sys.Fs.read(input)?
+                let mapped: Option<std.ReadMap> = try { Option.Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?) } catch { std.sys.IoError { .. } => Option.None }
+                match move mapped {
+                    .Some(m) => {
+                        defer try { m.close()? } catch { _ => () }
+                        read_csv_parallel(m.view_of())?
+                    }
+                    .None => {
+                        let data = std.sys.Fs.read(input)?
+                        read_csv_parallel(data)?
+                    }
+                }
             }
             if !logo.is_empty() { opts.logo = std.sys.Fs.read(logo)? }
-            let t = read_csv_parallel(data)?
             save(output, render(t, opts)?)?
             let rows = t.rows()
             std.sys.Stdio.eprintln("$rows rows -> $output")

@@ -4,21 +4,74 @@ namespace inkvein
 /// three times as long.
 const PAGE_LEVEL: u8 = 1u8
 
+struct StreamBatch {
+    data: Vec<u8>
+    lens: Vec<u64>
+}
+
+@derive(Copy)
+struct DeferredText { cell: Cell, x: i64, y: i64 }
+
+@derive(Copy)
+struct DeferredBadge { cell: Cell, x: i64, y: i64, color: Color }
+
 /// Renders the table as a finished PDF. Pages are drawn and compressed in
-/// parallel; the bytes are the same whatever the number of threads.
+/// parallel batches; the bytes are the same whatever the number of threads.
 pub fn render(t: Table, opts: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    let l = plan(t, opts)?
-    let numbers = [k for k in 0u64..l.pages.len()]
-    let streams = std.tasks.par_map_dynamic(numbers, 4) { k =>
-        std.compress.deflate.deflate_zlib_level(draw_page(t, l, k).view_of(), PAGE_LEVEL)
+    let l = plan_for_render(t, opts)?
+    if l.has_logo {
+        let (logo, batches) = all {
+            read_logo(opts.logo)?,
+            render_batches(t, l),
+        }
+        assemble(batches, l, .Some(move logo), opts.title)
+    } else {
+        let batches = render_batches(t, l)
+        assemble(batches, l, .None, opts.title)
     }
-    assemble(streams, l, opts.title)
 }
 
 /// How many pages `render` will produce.
-pub fn page_count(t: Table, opts: Options) -> u64 fails { Error } { plan(t, opts)?.pages.len() }
+pub fn page_count(t: Table, opts: Options) -> u64 fails { Error } { plan_core(t, opts, false, [])?.pages.len() }
 
+fn render_batches(t: Table, l: Layout) -> Vec<StreamBatch> needs { std.tasks.Tasks } {
+    let n_pages = l.pages.len()
+    let workers = std.tasks.Tasks.width()
+    let target = if workers > 0 { workers * 4 } else { 4u64 }
+    let batch = if n_pages <= target { 1u64 } else { least(64u64, (n_pages + target - 1) / target) }
+    let n_batches = (n_pages + batch - 1) / batch
+    let batch_ids = [b for b in 0u64..n_batches]
+    let badge_cols = [c for c in 0u64..l.looks.len() if l.looks[c] is .Badge { .. }]
+    std.tasks.par_map_dynamic(batch_ids, 1) { b =>
+        let a = b * batch
+        let end = least(a + batch, n_pages)
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let page_buf = std.bytes.Bytes.with_capacity(16384)
+        let data: Vec<u8> = Vec.with_capacity((end - a) * 2048)
+        let lens: Vec<u64> = Vec.with_capacity(end - a)
+        let spans: Vec<Span> = []
+        let pills: Vec<Pill> = []
+        let green: Vec<DeferredText> = []
+        let red: Vec<DeferredText> = []
+        let badges: Vec<DeferredBadge> = []
+        let label = std.bytes.Bytes.with_capacity(32)
+        for k in a..end {
+            page_buf.clear()
+            draw_page_into(t, l, k, badge_cols, mut page_buf, mut spans, mut pills, mut green, mut red, mut badges, mut label)
+            let written = std.compress.deflate.deflate_zlib_level_with_scratch_into(page_buf.view_of(), PAGE_LEVEL, mut scratch, mut data)
+            lens.push(written)
+        }
+        StreamBatch { data: move data, lens: move lens }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
 fn num(mut o: std.bytes.Bytes, n: i64) {
+    if n == 0 {
+        o.push_str("0 ")
+        return
+    }
     let v = n
     if v < 0 {
         o.push_byte('-')
@@ -53,11 +106,15 @@ fn fill(mut o: std.bytes.Bytes, c: Color) {
     o.push_str("rg\n")
 }
 
-/// A rectangle with half-circle ends: a thick line with round caps. `draw_page`
-/// sets the thickness and caps.
-fn pill(mut o: std.bytes.Bytes, p: Pill) {
-    rgb(mut o, p.color)
-    o.push_str("RG ")
+fn stroke(mut o: std.bytes.Bytes, c: Color) {
+    rgb(mut o, c)
+    o.push_str("RG\n")
+}
+
+/// A rectangle with half-circle ends: a thick line with round caps. The caller
+/// sets the stroke color, thickness and caps.
+@inline(always)
+fn pill_path(mut o: std.bytes.Bytes, p: Pill) {
     num(mut o, p.x + BADGE_H / 2)
     num(mut o, p.y + BADGE_H / 2)
     o.push_str("m ")
@@ -71,13 +128,13 @@ struct Pen { x: i64, y: i64 }
 
 /// Shows `t` at an absolute position, inside a text block.
 @inline(always)
-fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64) {
+fn show_raw(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64, escape: bool) {
     num(mut o, x - pen.x)
     num(mut o, y - pen.y)
     pen.x = x
     pen.y = y
     o.push_str("Td(")
-    if needs_escape(t.bytes) {
+    if escape {
         for c in t.bytes {
             if c == '(' || c == ')' || c == 92u8 { o.push_byte(92u8) }
             o.push_byte(c)
@@ -86,6 +143,11 @@ fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64) {
         o.push_bytes(t.bytes)
     }
     o.push_str(")Tj\n")
+}
+
+@inline(always)
+fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64) {
+    show_raw(mut o, mut pen, t, x, y, needs_escape(t.bytes))
 }
 
 fn needs_escape(t: [u8]) -> bool {
@@ -100,28 +162,97 @@ fn select(mut o: std.bytes.Bytes, s: TextStyle) {
     o.push_str("Tf ")
 }
 
-/// Shows lines that mostly share one look, setting it only around those that
-/// don't.
-fn show_lines(mut o: std.bytes.Bytes, mut pen: Pen, lines: [PlacedLine], style: TextStyle, color: Color) {
-    fill(mut o, color)
-    select(mut o, style)
-    for line in lines {
-        let recolor = line.color != color
-        let restyle = line.style != style
-        if recolor { fill(mut o, line.color) }
-        if restyle { select(mut o, line.style) }
-        show(mut o, mut pen, line.text, line.x, line.y)
-        if recolor { fill(mut o, color) }
-        if restyle { select(mut o, style) }
+/// Emits pills grouped by stroke color so each color sets `RG` once per page.
+fn emit_pills(mut o: std.bytes.Bytes, pills: [Pill]) {
+    if pills.len() == 0 { return }
+    o.push_str("1 J ")
+    num(mut o, BADGE_H)
+    o.push_str("w\n")
+    let seen: Vec<Color> = []
+    for p in pills {
+        let already = false
+        for c in seen { if c == p.color { already = true; break } }
+        if !already { seen.push(p.color) }
+    }
+    for color in seen {
+        stroke(mut o, color)
+        for p in pills { if p.color == color { pill_path(mut o, p) } }
     }
 }
 
-fn draw_page(t: Table, l: Layout, k: u64) -> std.bytes.Bytes {
-    let page = place_page(t, l, k)
-    let o = std.bytes.Bytes.with_capacity(16384)
+/// Emits badge labels grouped by fill color so each color sets `rg` once per page.
+fn emit_badges(t: Table, mut o: std.bytes.Bytes, mut pen: Pen, badges: [DeferredBadge]) {
+    if badges.len() == 0 { return }
+    select(mut o, BADGE)
+    let seen: Vec<Color> = []
+    for b in badges {
+        let already = false
+        for c in seen { if c == b.color { already = true; break } }
+        if !already { seen.push(b.color) }
+    }
+    for color in seen {
+        fill(mut o, color)
+        for b in badges {
+            if b.color == color { show_raw(mut o, mut pen, t.printed(b.cell), b.x, b.y, b.cell.escape) }
+        }
+    }
+}
+
+@inline(always)
+fn emit_body_slice(
+    t: Table, l: Layout, cells: RowCells, s: Slice, top: i64,
+    mut o: std.bytes.Bytes, mut pen: Pen, mut spans: Vec<Span>,
+    mut green: Vec<DeferredText>, mut red: Vec<DeferredText>,
+) {
+    let base = top - PAD_Y - BODY.size
+    for c in 0u64..cells.len() {
+        let cell = cells.cell(c)
+        if cell.is_empty() { continue }
+        let at = if s.from == 0 { 0u64 } else { l.resume[s.resume + c] }
+        if at == ENDED { continue }
+        let text = cells.printed(c)
+        if s.from == 0 && l.badge(t, c, cell) is .Some(_) { continue }
+        if cell.fits(l.rooms[c]) {
+            let x = l.start(c, BODY.length(cell.width))
+            if l.looks[c] is .Signed {
+                let sign = text.sign()
+                if sign > 0 {
+                    green.push(DeferredText { cell: cell, x: x, y: base })
+                    continue
+                } else if sign < 0 {
+                    red.push(DeferredText { cell: cell, x: x, y: base })
+                    continue
+                }
+            }
+            show_raw(mut o, mut pen, text, x, base, cell.escape)
+            continue
+        }
+        BODY.wrap(text, l.rooms[c], at, s.to - s.from, mut spans)
+        let y = base
+        for span in spans {
+            let line = text.line(span)
+            if span.a < span.b {
+                show_raw(mut o, mut pen, line, l.start(c, BODY.measure(line)), y, cell.escape)
+            }
+            y = y - LINE
+        }
+    }
+}
+
+fn draw_page_into(
+    t: Table, l: Layout, k: u64, badge_cols: [u64],
+    mut o: std.bytes.Bytes, mut spans: Vec<Span>,
+    mut pills: Vec<Pill>, mut green: Vec<DeferredText>, mut red: Vec<DeferredText>, mut badges: Vec<DeferredBadge>,
+    mut label: std.bytes.Bytes,
+) {
+    pills.clear()
+    green.clear()
+    red.clear()
+    badges.clear()
     let table_w = l.width - 2 * MARGIN
+    let top = l.height - MARGIN
     if k == 0 && l.head > 0 {
-        if l.logo is .Some(_) {
+        if l.has_logo {
             o.push_str("q ")
             num(mut o, l.logo_w)
             o.push_str("0 0 ")
@@ -132,36 +263,142 @@ fn draw_page(t: Table, l: Layout, k: u64) -> std.bytes.Bytes {
         }
         let pen = Pen { x: 0, y: 0 }
         o.push_str("BT ")
-        show_lines(mut o, mut pen, page.title, TITLE, l.accent.readable())
+        fill(mut o, l.accent.readable())
+        select(mut o, TITLE)
+        let ty = top - (l.head - HEAD_GAP - l.title_lines.len().to_i64() * TITLE_LINE) / 2 - TITLE.size
+        for line in l.title_lines {
+            show(mut o, mut pen, l.title.printed().line(line), MARGIN, ty)
+            ty = ty - TITLE_LINE
+        }
         o.push_str("ET\n")
+        top = top - l.head
     }
-    fill(mut o, l.accent)
-    rect(mut o, MARGIN, page.bar.y, table_w, page.bar.h)
-    fill(mut o, l.accent.tint(6))
-    for s in page.stripes { rect(mut o, MARGIN, s.y, table_w, s.h) }
 
-    let badges = false
-    for look in l.looks { if look is .Badge { .. } { badges = true } }
-    if badges {
-        o.push_str("1 J ")
-        num(mut o, BADGE_H)
-        o.push_str("w\n")
-        for p in page.pills { pill(mut o, p) }
+    let hh = row_height(l.header_lines)
+    fill(mut o, l.accent)
+    rect(mut o, MARGIN, top - hh, table_w, hh)
+
+    let page = l.pages[k]
+    let body_top = top - hh
+    fill(mut o, l.accent.tint(6))
+    if l.uniform {
+        let rh = row_height(1)
+        let y = body_top
+        for r in page.a..page.b {
+            if r % 2 == 1 { rect(mut o, MARGIN, y - rh, table_w, rh) }
+            y = y - rh
+        }
+    } else {
+        let y = body_top
+        for s in l.slices.view_of()[page.a..page.b] {
+            let sh = row_height(s.to - s.from)
+            if s.row % 2 == 1 { rect(mut o, MARGIN, y - sh, table_w, sh) }
+            y = y - sh
+        }
+    }
+
+    if badge_cols.len() > 0 {
+        let pill_dy = (BADGE_H - BADGE.size * 7 / 10) / 2
+        if l.uniform {
+            let rh = row_height(1)
+            let y = body_top
+            for r in page.a..page.b {
+                let cells = t.row(r)
+                let base = y - PAD_Y - BODY.size
+                for c in badge_cols {
+                    if c >= cells.len() { continue }
+                    let cell = cells.cell(c)
+                    if l.badge(t, c, cell) is .Some(b) {
+                        pills.push(Pill { x: l.x[c] + PAD_X, y: base - pill_dy, w: b.2, color: b.1 })
+                        badges.push(DeferredBadge { cell: cell, x: l.x[c] + PAD_X + BADGE_PAD, y: base, color: b.0 })
+                    }
+                }
+                y = y - rh
+            }
+        } else {
+            let y = body_top
+            for s in l.slices.view_of()[page.a..page.b] {
+                let sh = row_height(s.to - s.from)
+                if s.from == 0 {
+                    let cells = t.row(s.row)
+                    let base = y - PAD_Y - BODY.size
+                    for c in badge_cols {
+                        if c >= cells.len() { continue }
+                        let cell = cells.cell(c)
+                        if l.badge(t, c, cell) is .Some(b) {
+                            pills.push(Pill { x: l.x[c] + PAD_X, y: base - pill_dy, w: b.2, color: b.1 })
+                            badges.push(DeferredBadge { cell: cell, x: l.x[c] + PAD_X + BADGE_PAD, y: base, color: b.0 })
+                        }
+                    }
+                }
+                y = y - sh
+            }
+        }
+        emit_pills(mut o, pills.view_of())
     }
 
     let pen = Pen { x: 0, y: 0 }
     o.push_str("BT ")
-    show_lines(mut o, mut pen, page.header, HEADER, l.accent.on())
-    show_lines(mut o, mut pen, page.lines, BODY, INK)
-    let label = std.bytes.Bytes.new()
+    fill(mut o, l.accent.on())
+    select(mut o, HEADER)
+    let header_cells = t.header()
+    let hbase = top - PAD_Y - HEADER.size
+    for c in 0u64..header_cells.len() {
+        let cell = header_cells.cell(c)
+        if cell.is_empty() { continue }
+        let text = header_cells.printed(c)
+        if cell.fits(l.rooms[c]) {
+            show_raw(mut o, mut pen, text, l.start(c, HEADER.length(cell.width)), hbase, cell.escape)
+            continue
+        }
+        HEADER.wrap(text, l.rooms[c], 0, l.header_lines, mut spans)
+        let hy = hbase
+        for span in spans {
+            let line = text.line(span)
+            if span.a < span.b {
+                show_raw(mut o, mut pen, line, l.start(c, HEADER.measure(line)), hy, cell.escape)
+            }
+            hy = hy - LINE
+        }
+    }
+
+    fill(mut o, INK)
+    select(mut o, BODY)
+    if l.uniform {
+        let rh = row_height(1)
+        let y = body_top
+        for r in page.a..page.b {
+            emit_body_slice(t, l, t.row(r), Slice { row: r, from: 0, to: 1, resume: 0 }, y, mut o, mut pen, mut spans, mut green, mut red)
+            y = y - rh
+        }
+    } else {
+        let y = body_top
+        for s in l.slices.view_of()[page.a..page.b] {
+            let sh = row_height(s.to - s.from)
+            emit_body_slice(t, l, t.row(s.row), s, y, mut o, mut pen, mut spans, mut green, mut red)
+            y = y - sh
+        }
+    }
+
+    if green.len() > 0 {
+        fill(mut o, GREEN)
+        for item in green { show_raw(mut o, mut pen, t.printed(item.cell), item.x, item.y, item.cell.escape) }
+    }
+    if red.len() > 0 {
+        fill(mut o, RED)
+        for item in red { show_raw(mut o, mut pen, t.printed(item.cell), item.x, item.y, item.cell.escape) }
+    }
+
+    label.clear()
     label.push_u64(k + 1)
     label.push_str(" / ")
     label.push_u64(l.pages.len())
     o.push_str("0.36 0.42 0.52 rg ")
     let number = Printed { bytes: label.view_of() }
-    show(mut o, mut pen, number, l.width - MARGIN - BODY.measure(number), MARGIN)
+    show_raw(mut o, mut pen, number, l.width - MARGIN - BODY.measure(number), MARGIN, false)
+
+    emit_badges(t, mut o, mut pen, badges.view_of())
     o.push_str("ET\n")
-    o
 }
 
 fn begin(mut o: std.bytes.Bytes, mut at: Vec<u64>) {
@@ -170,11 +407,28 @@ fn begin(mut o: std.bytes.Bytes, mut at: Vec<u64>) {
     o.push_str(" 0 obj\n")
 }
 
-fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
+@inline(always)
+@overflow(wrap)
+fn push_xref_offset(mut o: std.bytes.Bytes, v: u64) {
+    let d = 1_000_000_000u64
+    let rem = v
+    while d > 0 {
+        o.push_byte(48u8 + (rem / d).to_u8())
+        rem = rem % d
+        d = d / 10
+    }
+    o.push_str(" 00000 n \n")
+}
+
+fn assemble(batches: [StreamBatch], l: Layout, logo: Option<Logo>, title: str) -> Vec<u8> {
+    let n_pages = 0u64
     let size = 4096u64
-    for s in streams { size = size + s.len() + 320 }
+    for b in batches {
+        n_pages = n_pages + b.lens.len()
+        size = size + b.data.len() + b.lens.len() * 320
+    }
     let o = std.bytes.Bytes.with_capacity(size)
-    let at: Vec<u64> = []
+    let at: Vec<u64> = Vec.with_capacity(6 + 2 * n_pages + 2)
     o.push_str("%PDF-1.4\n%")
     for _ in 0..4 { o.push_byte(226u8) }
     o.push_byte(10u8)
@@ -185,15 +439,15 @@ fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
     num(mut o, l.width)
     num(mut o, l.height)
     o.push_str("]/Resources<</Font<</R 3 0 R/B 4 0 R>>")
-    if l.logo is .Some(_) {
+    if logo is .Some(_) {
         o.push_str("/XObject<</L ")
-        o.push_u64(6 + 2 * streams.len())
+        o.push_u64(6 + 2 * n_pages)
         o.push_str(" 0 R>>")
     }
     o.push_str(">>/Count ")
-    o.push_u64(streams.len())
+    o.push_u64(n_pages)
     o.push_str("/Kids[")
-    for k in 0u64..streams.len() {
+    for k in 0u64..n_pages {
         o.push_u64(6 + 2 * k)
         o.push_str(" 0 R ")
     }
@@ -210,30 +464,28 @@ fn assemble(streams: [Vec<u8>], l: Layout, title: str) -> Vec<u8> {
         o.push_byte('>')
     }
     o.push_str(">>\nendobj\n")
-    for s in streams {
-        begin(mut o, mut at)
-        o.push_str("<</Type/Page/Parent 2 0 R/Contents ")
-        o.push_u64(at.len() + 1)
-        o.push_str(" 0 R>>\nendobj\n")
-        begin(mut o, mut at)
-        o.push_str("<</Filter/FlateDecode/Length ")
-        o.push_u64(s.len())
-        o.push_str(">>stream\n")
-        o.push_bytes(s.view_of())
-        o.push_str("\nendstream\nendobj\n")
+    for b in batches {
+        let off = 0u64
+        for len in b.lens {
+            begin(mut o, mut at)
+            o.push_str("<</Type/Page/Parent 2 0 R/Contents ")
+            o.push_u64(at.len() + 1)
+            o.push_str(" 0 R>>\nendobj\n")
+            begin(mut o, mut at)
+            o.push_str("<</Filter/FlateDecode/Length ")
+            o.push_u64(len)
+            o.push_str(">>stream\n")
+            o.push_bytes(b.data.view_of()[off..off + len])
+            o.push_str("\nendstream\nendobj\n")
+            off = off + len
+        }
     }
-    if l.logo is .Some(pic) { push_logo(mut o, mut at, pic) }
+    if logo is .Some(pic) { push_logo(mut o, mut at, pic) }
     let xref = o.len()
     o.push_str("xref\n0 ")
     o.push_u64(at.len() + 1)
     o.push_str("\n0000000000 65535 f \n")
-    for v in at {
-        let digits = std.bytes.Bytes.new()
-        digits.push_u64(v)
-        for _ in digits.len()..10u64 { o.push_byte('0') }
-        o.push_bytes(digits.view_of())
-        o.push_str(" 00000 n \n")
-    }
+    for v in at { push_xref_offset(mut o, v) }
     o.push_str("trailer<</Size ")
     o.push_u64(at.len() + 1)
     o.push_str("/Root 1 0 R/Info 5 0 R>>\nstartxref\n")

@@ -190,10 +190,10 @@ test "a cut row picks every cell up where the last page left it" {
     }
 }
 
-fn same_cells(a: Table, x: [Cell], b: Table, y: [Cell]) -> bool {
+fn same_cells(a: Table, x: RowCells, b: Table, y: RowCells) -> bool {
     if x.len() != y.len() { return false }
     for i in 0u64..x.len() {
-        if x[i].width != y[i].width || !b.says(y[i], a.name(x[i])) { return false }
+        if x.cell(i).width != y.cell(i).width || !b.says(y.cell(i), a.name(x.cell(i))) { return false }
     }
     true
 }
@@ -322,10 +322,39 @@ test "rows and columns answer for short rows and line breaks" {
     assert t.rows() == 2
     assert t.header().len() == 2
     assert t.row(0).len() == 1
-    assert t.row(1)[1].is_broken()
+    assert t.row(1).cell(1).is_broken()
     assert t.columns[0].is_figures()
     assert !t.columns[1].is_figures()
     assert t.columns[1].widest == HEADER.width(Name.of("wide").printed())
     let empty = read_csv(std.bytes.of_str(""))?
     assert empty.rows() == 0 && empty.header().len() == 0
+}
+
+test "uniform tables paginate without slices and render badges, signs and escapes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let csv = std.bytes.Bytes.new()
+        csv.push_str("name,delta,status\n")
+        for i in 0u64..45u64 {
+            csv.push_str("Item (")
+            csv.push_u64(i)
+            csv.push_str("),")
+            csv.push_str(if i % 3 == 0 { "+12.5%" } else if i % 3 == 1 { "-4.0%" } else { "0.0%" })
+            csv.push_str(if i % 2 == 0 { ",Active\n" } else { ",Lost\n" })
+        }
+        let t = read_csv(csv.view_of())?
+        let logo = image.png_encode(image.Image { w: 4, h: 2, pixels: [200u8 for _ in 0..32] })?
+        let opts = Options {
+            title: "Report (Q4)",
+            logo: move logo,
+            signed: ["delta"],
+            badges: [Badges { column: "status", colors: [("Active", GREEN), ("Lost", RED)] }],
+        }
+        let l = plan(t, opts)?
+        assert l.uniform
+        assert l.slices.len() == 0
+        assert l.pages.len() >= 2
+        let pdf = render(t, opts)?
+        assert pdf[0] == '%'
+        assert pdf.len() > 500
+    }
 }

@@ -131,6 +131,7 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
+          TEST_BLOCK=$(printf '    (testpath/"in.csv").write("Name,Value\\nAlpha,1\\n")\n    system bin/"inkvein", testpath/"in.csv", "-o", testpath/"out.pdf"\n    assert_predicate testpath/"out.pdf", :exist?')
           ./scripts/update-formula.sh \
             --name inkvein \
             --version "$VER" \
@@ -138,9 +139,7 @@ jobs:
             --desc "Turn a CSV into a good-looking PDF report, fast" \
             --repo "${{ github.repository }}" \
             --checksums ../SHA256SUMS.txt \
-            --test-block '    (testpath/"in.csv").write("Name,Value\nAlpha,1\n")
-    system bin/"inkvein", testpath/"in.csv", "-o", testpath/"out.pdf"
-    assert_predicate testpath/"out.pdf", :exist?'
+            --test-block "$TEST_BLOCK"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

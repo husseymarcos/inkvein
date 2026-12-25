@@ -103,3 +103,49 @@ jobs:
               --title "$TAG" \
               --generate-notes
           fi
+
+  homebrew:
+    name: Update Homebrew formula
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Homebrew tap
+        uses: actions/checkout@v4
+        with:
+          repository: husseymarcos/homebrew-tap
+          path: tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+
+      - name: Download release checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          gh release download "$TAG" \
+            -R "${{ github.repository }}" \
+            -p SHA256SUMS.txt \
+            -O SHA256SUMS.txt
+
+      - name: Update formula and push
+        working-directory: tap
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          ./scripts/update-formula.sh \
+            --name inkvein \
+            --version "$VER" \
+            --tag "$TAG" \
+            --desc "Turn a CSV into a good-looking PDF report, fast" \
+            --repo "${{ github.repository }}" \
+            --checksums ../SHA256SUMS.txt \
+            --test-block '    (testpath/"in.csv").write("Name,Value\nAlpha,1\n")
+    system bin/"inkvein", testpath/"in.csv", "-o", testpath/"out.pdf"
+    assert_predicate testpath/"out.pdf", :exist?'
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/inkvein.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "inkvein ${VER}"
+            git push origin HEAD:main
+          fi

@@ -26,6 +26,12 @@ separated by commas, semicolons or tabs.
 
 ## Install
 
+**Homebrew (macOS arm64, Linux x86_64/arm64):**
+
+```sh
+brew install husseymarcos/tap/inkvein
+```
+
 **Shell (Linux x86_64/arm64, macOS arm64):**
 
 ```sh

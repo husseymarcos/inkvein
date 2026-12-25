@@ -47,6 +47,7 @@ jobs:
       - name: Check and test
         run: |
           blood -V
+          blood pkg fetch
           blood check
           blood test
 

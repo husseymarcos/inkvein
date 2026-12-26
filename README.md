@@ -38,7 +38,7 @@ brew install husseymarcos/tap/inkvein
 curl -fsSL https://raw.githubusercontent.com/husseymarcos/inkvein/main/install.sh | sh
 ```
 
-**From source** (requires [Blood](https://blood-lang.org) 0.0.19):
+**From source** (requires [Blood](https://blood-lang.org) 0.0.22):
 
 ```sh
 git clone https://github.com/husseymarcos/inkvein && cd inkvein

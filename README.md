@@ -55,6 +55,8 @@ blood build --release -o ~/.local/bin/inkvein
 | `--color COLOR` | Header color. Stripes and title follow it |
 | `--badge COLUMN` | Shows a column as colored pills. Choose colors with `COLUMN:Value=color,...` |
 | `--signed COLUMN` | Green figures above zero, red below |
+| `--font FONT` | TrueType font to embed (subsetted into the PDF); its characters print as-is |
+| `--font-bold FONT` | Bold face of the font. Default: the `--font` file |
 | `--landscape` | Turns the page sideways |
 
 A color is a hex code or one of `red`, `green`, `blue`, `amber`, `purple`, `teal`, `pink`,
@@ -77,6 +79,10 @@ let pdf = inkvein.render(table, inkvein.Options {
 
 `inkvein.lost_characters(table, title)` counts the characters that will print as `?`.
 
+With a font, read with `inkvein.read_csv_font(data, font, font_bold)` instead of
+`read_csv` (`font_bold` may be empty; bold text then uses the regular face).
+The parsed fonts travel with the table, so `render` needs no font option.
+
 `render` draws pages in parallel, which is what the `.Scheduler` permission is for. Call it inside
 `provide { std.tasks.PoolTasks }`.
 
@@ -97,9 +103,10 @@ aren't drawn identically. With a logo, badges and signed figures, Inkvein took 0
 ## Limits
 
 - Text uses the PDF's built-in Helvetica, which covers Western European languages. Other
-  characters print as `?`, and the command tells you how many.
+  characters print as `?`, and the command tells you how many. Pass `--font FONT` with a
+  TrueType font to print them as-is; characters the font lacks still print as `?`.
 - A file with too many columns to print readably is refused.
-- One table per file, on A4. No custom fonts yet.
+- One table per file, on A4.
 - Blood is in early pre-alpha, so expect this to need updates as the language changes.
 
 ## License

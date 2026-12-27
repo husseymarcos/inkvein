@@ -94,14 +94,19 @@ fn Layout.badge(l: Layout, t: Table, col: u64, cell: Cell) -> Option<(Color, Col
                 return .Some((colors[i], tints[i], w))
             }
         }
-        let w = badge_width(t.printed(cell))
+        let w = badge_width(t, t.printed(cell))
         if w > max_w { return .None }
         return .Some((GRAY, GRAY.tint(13), w))
     }
     .None
 }
 
-fn badge_width(t: Printed) -> i64 { BADGE.measure(t) + 2 * BADGE_PAD }
+/// Badge text is body text in a pill: in font mode it measures (and draws)
+/// in the regular face, since cells hold regular-face glyph units.
+fn badge_width(t: Table, p: Printed) -> i64 {
+    if t.font is .Some(f) { return BADGE.length(width_face(f.view(), p.bytes)) + 2 * BADGE_PAD }
+    BADGE.measure(p) + 2 * BADGE_PAD
+}
 
 fn row_height(lines: u64) -> i64 { lines.to_i64() * LINE + 2 * PAD_Y }
 
@@ -140,7 +145,7 @@ fn badge_column(t: Table, col: u64, look: Look) -> i64 {
     let header = t.header()
     let widest: i64 = if col < header.len() {
         let hc = header.cell(col)
-        if !hc.is_empty() { line_room(t.longest_line(hc)) } else { 0 }
+        if !hc.is_empty() { line_room(t.longest_line(hc, true)) } else { 0 }
     } else {
         0
     }
@@ -155,7 +160,7 @@ fn badge_column(t: Table, col: u64, look: Look) -> i64 {
         if col >= row.len() { continue }
         let cell = row.cell(col)
         if cell.is_empty() { continue }
-        let w = if cell.is_broken() { line_room(t.longest_line(cell)) } else { badge_width(row.printed(col)) }
+        let w = if cell.is_broken() { line_room(t.longest_line(cell, false)) } else { badge_width(t, row.printed(col)) }
         if w > widest { widest = w }
     }
     widest
@@ -240,10 +245,10 @@ priv fn plan_setup(t: Table, opts: Options, decode_logo: bool) -> Layout fails {
             logo_h = LOGO_W * ph.to_i64() / pw.to_i64()
         }
     }
-    let title = Name.of(opts.title)
+    let title = name_for(t, opts.title, true)
     let title_lines: Vec<Span> = []
     if !opts.title.is_empty() {
-        TITLE.wrap(title.printed(), TITLE.em(width - 2 * MARGIN - logo_w - HEAD_GAP), 0, ALL_LINES, mut spans)
+        wrap_for(t, TITLE, title.printed(), TITLE.em(width - 2 * MARGIN - logo_w - HEAD_GAP), 0, ALL_LINES, mut spans)
         for i in 0u64..least(spans.len(), MAX_TITLE_LINES) { title_lines.push(spans[i]) }
     }
     let head = title_lines.len().to_i64() * TITLE_LINE
@@ -328,7 +333,7 @@ fn lines_of(t: Table, l: Layout, cells: RowCells, header: bool, tight: [u64], mu
         if c >= cells.len() { continue }
         let cell = cells.cell(c)
         if !l.wraps(t, header, c, cell) { continue }
-        style.wrap(cells.printed(c), l.rooms[c], 0, ALL_LINES, mut spans)
+        wrap_for(t, style, cells.printed(c), l.rooms[c], 0, ALL_LINES, mut spans)
         if spans.len() > lines { lines = spans.len() }
     }
     lines
@@ -342,7 +347,7 @@ fn push_resume(t: Table, mut l: Layout, cells: RowCells, lines: u64, start: u64,
     for c in 0u64..cells.len() {
         let cell = cells.cell(c)
         if !l.wraps(t, false, c, cell) { continue }
-        BODY.wrap(cells.printed(c), l.rooms[c], 0, ALL_LINES, mut spans)
+        wrap_for(t, BODY, cells.printed(c), l.rooms[c], 0, ALL_LINES, mut spans)
         let k = 1u64
         while start + (k - 1) * most < spans.len() {
             l.resume[base + k * t.columns.len() + c] = spans[start + (k - 1) * most].a
@@ -432,16 +437,16 @@ fn place_slice(t: Table, l: Layout, cells: RowCells, header: bool, s: Slice, top
         }
         if cell.fits(l.rooms[c]) {
             let color = ink
-            if !header && l.looks[c] is .Signed { color = sign_color(text) ?? ink }
+            if !header && l.looks[c] is .Signed { color = sign_color_for(t, text) ?? ink }
             out.push(PlacedLine { text: text, x: l.start(c, style.length(cell.width)), y: base, style: style, color: color })
             continue
         }
-        style.wrap(text, l.rooms[c], at, s.to - s.from, mut spans)
+        wrap_for(t, style, text, l.rooms[c], at, s.to - s.from, mut spans)
         let y = base
         for span in spans {
             let line = text.line(span)
             if span.a < span.b {
-                out.push(PlacedLine { text: line, x: l.start(c, style.measure(line)), y: y, style: style, color: ink })
+                out.push(PlacedLine { text: line, x: l.start(c, measure_for(t, style, line)), y: y, style: style, color: ink })
             }
             y = y - LINE
         }

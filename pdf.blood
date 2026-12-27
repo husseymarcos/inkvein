@@ -9,6 +9,45 @@ struct StreamBatch {
     lens: Vec<u64>
 }
 
+/// One embedded face, ready to write: subset font bytes and, per CID
+/// (assigned in ascending glyph order over the subset), the subset glyph
+/// ID, the 1/1000-em width, and the codepoint `ToUnicode` maps it back to.
+struct FaceEmit {
+    subset: Vec<u8>
+    gid_to_cid: Vec<u32>
+    cid_to_subgid: Vec<u32>
+    widths_by_cid: Vec<u32>
+    cps_by_cid: Vec<u32>
+    ascent: i64
+    descent: i64
+    bb_xmin: i64
+    bb_ymin: i64
+    bb_xmax: i64
+    bb_ymax: i64
+}
+
+fn FaceEmit.empty() -> FaceEmit {
+    return FaceEmit {
+        subset: [], gid_to_cid: [], cid_to_subgid: [], widths_by_cid: [], cps_by_cid: [],
+        ascent: 0, descent: 0, bb_xmin: 0, bb_ymin: 0, bb_xmax: 0, bb_ymax: 0,
+    }
+}
+
+/// Both faces to embed, or `present: false` for the Helvetica path.
+struct FontEmit {
+    present: bool
+    regular: FaceEmit
+    bold: Option<FaceEmit>
+}
+
+fn FontEmit.none() -> FontEmit {
+    return FontEmit { present: false, regular: FaceEmit.empty(), bold: .None }
+}
+
+/// Glyph-ID → CID maps for the draw, per face. Empty slices in Helvetica mode.
+@derive(Copy)
+struct FontMaps { regular: [u32], bold: [u32] }
+
 @derive(Copy)
 struct DeferredText { cell: Cell, x: i64, y: i64 }
 
@@ -19,22 +58,132 @@ struct DeferredBadge { cell: Cell, x: i64, y: i64, color: Color }
 /// parallel batches; the bytes are the same whatever the number of threads.
 pub fn render(t: Table, opts: Options) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     let l = plan_for_render(t, opts)?
+    let fonts = build_font_emit(t, l)
+    let maps = font_maps(fonts)
     if l.has_logo {
         let (logo, batches) = all {
             read_logo(opts.logo)?,
-            render_batches(t, l),
+            render_batches(t, l, maps),
         }
-        assemble(batches, l, .Some(move logo), opts.title)
+        assemble(batches, l, .Some(move logo), opts.title, fonts)
     } else {
-        let batches = render_batches(t, l)
-        assemble(batches, l, .None, opts.title)
+        let batches = render_batches(t, l, maps)
+        assemble(batches, l, .None, opts.title, fonts)
     }
+}
+
+fn font_maps(fonts: FontEmit) -> FontMaps {
+    if fonts.bold is .Some(b) {
+        return FontMaps { regular: fonts.regular.gid_to_cid.view_of(), bold: b.gid_to_cid.view_of() }
+    }
+    FontMaps { regular: fonts.regular.gid_to_cid.view_of(), bold: fonts.regular.gid_to_cid.view_of() }
+}
+
+fn mark_units(mut mark: Vec<u8>, d: [u8]) {
+    let i = 0u64
+    while i + 1 < d.len() {
+        let g = unit_at(d, i).to_u64()
+        if g < mark.len() { mark[g] = 1u8 }
+        i = i + 2
+    }
+}
+
+/// Glyphs the document actually prints, per face, ascending. Collected by
+/// scanning the stored glyph units: every cell, the title, the badge names,
+/// and the page-number label's digits.
+fn collect_used(t: Table, l: Layout) -> (Vec<u32>, Vec<u32>) {
+    let reg: Vec<u32> = []
+    let bold_used: Vec<u32> = []
+    if t.font is .Some(f) {
+        let has_bold = t.font_bold is .Some(_)
+        let bold_n = if t.font_bold is .Some(bf) { bf.num_glyphs } else { f.num_glyphs }
+        let reg_mark: Vec<u8> = [0u8 for _ in 0u64..f.num_glyphs.to_u64()]
+        let bold_mark: Vec<u8> = [0u8 for _ in 0u64..bold_n.to_u64()]
+        for pi in 0u64..t.parts.len() {
+            let part = t.parts[pi]
+            for rec in 0u64..part.starts.len() - 1 {
+                let a = part.starts[rec].to_u64()
+                let b = part.starts[rec + 1].to_u64()
+                for ci in a..b {
+                    let cell_a = part.offsets[ci].to_u64()
+                    let cell_b = part.offsets[ci + 1].to_u64()
+                    let bytes = part.text.view_of()[cell_a..cell_b]
+                    if pi == 0 && rec == 0 && has_bold {
+                        mark_units(mut bold_mark, bytes)
+                    } else {
+                        mark_units(mut reg_mark, bytes)
+                    }
+                }
+            }
+        }
+        if has_bold {
+            mark_units(mut bold_mark, l.title.printed().bytes)
+        } else {
+            mark_units(mut reg_mark, l.title.printed().bytes)
+        }
+        for look in l.looks {
+            if look is .Badge { names, .. } {
+                for n in names { mark_units(mut reg_mark, n.text.view_of()) }
+            }
+        }
+        for cp in [48u32, 49, 50, 51, 52, 53, 54, 55, 56, 57, 32, 47] {
+            let g = f.glyph(cp)
+            if g > 0 && g.to_u64() < reg_mark.len() { reg_mark[g.to_u64()] = 1u8 }
+        }
+        for g in 0u64..reg_mark.len() { if reg_mark[g] == 1u8 { reg.push(g.to_u32()) } }
+        for g in 0u64..bold_mark.len() { if bold_mark[g] == 1u8 { bold_used.push(g.to_u32()) } }
+    }
+    (move reg, move bold_used)
+}
+
+fn build_face_emit(f: Font, used: [u32]) -> FaceEmit {
+    let sub = f.subset(used)
+    let gid_to_cid: Vec<u32> = [0xFFFFFFFFu32 for _ in 0u64..f.num_glyphs.to_u64()]
+    let cid_to_subgid: Vec<u32> = []
+    let widths_by_cid: Vec<u32> = []
+    let cps_by_cid: Vec<u32> = []
+    let rev = f.reverse_cps()
+    let cid = 0u32
+    for old in 0u64..f.num_glyphs.to_u64() {
+        let ng = sub.old_to_new[old]
+        if ng == 0xFFFFFFFF { continue }
+        gid_to_cid[old] = cid
+        cid_to_subgid.push(ng)
+        widths_by_cid.push(f.widths[old])
+        let cp = rev[old]
+        cps_by_cid.push(if cp == 0xFFFFFFFF { 0xFFFD } else { cp })
+        cid = cid + 1
+    }
+    return FaceEmit {
+        subset: move sub.bytes,
+        gid_to_cid: move gid_to_cid,
+        cid_to_subgid: move cid_to_subgid,
+        widths_by_cid: move widths_by_cid,
+        cps_by_cid: move cps_by_cid,
+        ascent: f.ascent,
+        descent: f.descent,
+        bb_xmin: f.bb_xmin,
+        bb_ymin: f.bb_ymin,
+        bb_xmax: f.bb_xmax,
+        bb_ymax: f.bb_ymax,
+    }
+}
+
+fn build_font_emit(t: Table, l: Layout) -> FontEmit {
+    if t.font is .Some(f) {
+        let (reg_used, bold_used) = collect_used(t, l)
+        let regular = build_face_emit(f, reg_used.view_of())
+        let bold: Option<FaceEmit> = .None
+        if t.font_bold is .Some(bf) { bold = .Some(build_face_emit(bf, bold_used.view_of())) }
+        return FontEmit { present: true, regular: move regular, bold: move bold }
+    }
+    FontEmit.none()
 }
 
 /// How many pages `render` will produce.
 pub fn page_count(t: Table, opts: Options) -> u64 fails { Error } { plan_core(t, opts, false, [])?.pages.len() }
 
-fn render_batches(t: Table, l: Layout) -> Vec<StreamBatch> needs { std.tasks.Tasks } {
+fn render_batches(t: Table, l: Layout, maps: FontMaps) -> Vec<StreamBatch> needs { std.tasks.Tasks } {
     let n_pages = l.pages.len()
     let workers = std.tasks.Tasks.width()
     let target = if workers > 0 { workers * 4 } else { 4u64 }
@@ -57,7 +206,7 @@ fn render_batches(t: Table, l: Layout) -> Vec<StreamBatch> needs { std.tasks.Tas
         let label = std.bytes.Bytes.with_capacity(32)
         for k in a..end {
             page_buf.clear()
-            draw_page_into(t, l, k, badge_cols, mut page_buf, mut spans, mut pills, mut green, mut red, mut badges, mut label)
+            draw_page_into(t, l, k, badge_cols, maps, mut page_buf, mut spans, mut pills, mut green, mut red, mut badges, mut label)
             let written = std.compress.deflate.deflate_zlib_level_with_scratch_into(page_buf.view_of(), PAGE_LEVEL, mut scratch, mut data)
             lens.push(written)
         }
@@ -126,13 +275,28 @@ fn pill_path(mut o: std.bytes.Bytes, p: Pill) {
 /// Where the last text in a text block started. PDF places text relative to it.
 struct Pen { x: i64, y: i64 }
 
-/// Shows `t` at an absolute position, inside a text block.
+/// Shows `t` at an absolute position, inside a text block. With a font,
+/// `t` holds glyph units and is written as a hex string of CIDs (`bold`
+/// picks the face's map); without one it is a WinAnsi literal string.
 @inline(always)
-fn show_raw(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64, escape: bool) {
+fn show_raw(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64, escape: bool, bold: bool, maps: FontMaps) {
     num(mut o, x - pen.x)
     num(mut o, y - pen.y)
     pen.x = x
     pen.y = y
+    if maps.regular.len() > 0 {
+        let m = if bold { maps.bold } else { maps.regular }
+        o.push_byte('<')
+        let i = 0u64
+        while i + 1 < t.bytes.len() {
+            let gid = unit_at(t.bytes, i)
+            let cid = if gid.to_u64() < m.len() { m[gid.to_u64()] } else { 0u32 }
+            push_hex4(mut o, cid)
+            i = i + 2
+        }
+        o.push_str(">Tj\n")
+        return
+    }
     o.push_str("Td(")
     if escape {
         for c in t.bytes {
@@ -146,8 +310,8 @@ fn show_raw(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64, es
 }
 
 @inline(always)
-fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64) {
-    show_raw(mut o, mut pen, t, x, y, needs_escape(t.bytes))
+fn show(mut o: std.bytes.Bytes, mut pen: Pen, t: Printed, x: i64, y: i64, bold: bool, maps: FontMaps) {
+    show_raw(mut o, mut pen, t, x, y, needs_escape(t.bytes), bold, maps)
 }
 
 fn needs_escape(t: [u8]) -> bool {
@@ -156,9 +320,11 @@ fn needs_escape(t: [u8]) -> bool {
 }
 
 /// Makes `s` the font for the text that follows.
-fn select(mut o: std.bytes.Bytes, s: TextStyle) {
-    o.push_str(if s.bold { "/B " } else { "/R " })
-    num(mut o, s.size)
+fn select(mut o: std.bytes.Bytes, s: TextStyle) { select2(mut o, s.bold, s.size) }
+
+fn select2(mut o: std.bytes.Bytes, bold: bool, size: i64) {
+    o.push_str(if bold { "/B " } else { "/R " })
+    num(mut o, size)
     o.push_str("Tf ")
 }
 
@@ -181,9 +347,10 @@ fn emit_pills(mut o: std.bytes.Bytes, pills: [Pill]) {
 }
 
 /// Emits badge labels grouped by fill color so each color sets `rg` once per page.
-fn emit_badges(t: Table, mut o: std.bytes.Bytes, mut pen: Pen, badges: [DeferredBadge]) {
+fn emit_badges(t: Table, mut o: std.bytes.Bytes, mut pen: Pen, badges: [DeferredBadge], maps: FontMaps) {
     if badges.len() == 0 { return }
-    select(mut o, BADGE)
+    // In font mode badge text is regular-face glyph units (see badge_width).
+    if maps.regular.len() > 0 { select2(mut o, false, BADGE.size) } else { select(mut o, BADGE) }
     let seen: Vec<Color> = []
     for b in badges {
         let already = false
@@ -193,7 +360,7 @@ fn emit_badges(t: Table, mut o: std.bytes.Bytes, mut pen: Pen, badges: [Deferred
     for color in seen {
         fill(mut o, color)
         for b in badges {
-            if b.color == color { show_raw(mut o, mut pen, t.printed(b.cell), b.x, b.y, b.cell.escape) }
+            if b.color == color { show_raw(mut o, mut pen, t.printed(b.cell), b.x, b.y, b.cell.escape, false, maps) }
         }
     }
 }
@@ -202,7 +369,7 @@ fn emit_badges(t: Table, mut o: std.bytes.Bytes, mut pen: Pen, badges: [Deferred
 fn emit_body_slice(
     t: Table, l: Layout, cells: RowCells, s: Slice, top: i64,
     mut o: std.bytes.Bytes, mut pen: Pen, mut spans: Vec<Span>,
-    mut green: Vec<DeferredText>, mut red: Vec<DeferredText>,
+    mut green: Vec<DeferredText>, mut red: Vec<DeferredText>, maps: FontMaps,
 ) {
     let base = top - PAD_Y - BODY.size
     for c in 0u64..cells.len() {
@@ -215,7 +382,7 @@ fn emit_body_slice(
         if cell.fits(l.rooms[c]) {
             let x = l.start(c, BODY.length(cell.width))
             if l.looks[c] is .Signed {
-                let sign = text.sign()
+                let sign = sign_for(t, text)
                 if sign > 0 {
                     green.push(DeferredText { cell: cell, x: x, y: base })
                     continue
@@ -224,15 +391,15 @@ fn emit_body_slice(
                     continue
                 }
             }
-            show_raw(mut o, mut pen, text, x, base, cell.escape)
+            show_raw(mut o, mut pen, text, x, base, cell.escape, false, maps)
             continue
         }
-        BODY.wrap(text, l.rooms[c], at, s.to - s.from, mut spans)
+        wrap_for(t, BODY, text, l.rooms[c], at, s.to - s.from, mut spans)
         let y = base
         for span in spans {
             let line = text.line(span)
             if span.a < span.b {
-                show_raw(mut o, mut pen, line, l.start(c, BODY.measure(line)), y, cell.escape)
+                show_raw(mut o, mut pen, line, l.start(c, measure_for(t, BODY, line)), y, cell.escape, false, maps)
             }
             y = y - LINE
         }
@@ -240,7 +407,7 @@ fn emit_body_slice(
 }
 
 fn draw_page_into(
-    t: Table, l: Layout, k: u64, badge_cols: [u64],
+    t: Table, l: Layout, k: u64, badge_cols: [u64], maps: FontMaps,
     mut o: std.bytes.Bytes, mut spans: Vec<Span>,
     mut pills: Vec<Pill>, mut green: Vec<DeferredText>, mut red: Vec<DeferredText>, mut badges: Vec<DeferredBadge>,
     mut label: std.bytes.Bytes,
@@ -267,7 +434,7 @@ fn draw_page_into(
         select(mut o, TITLE)
         let ty = top - (l.head - HEAD_GAP - l.title_lines.len().to_i64() * TITLE_LINE) / 2 - TITLE.size
         for line in l.title_lines {
-            show(mut o, mut pen, l.title.printed().line(line), MARGIN, ty)
+            show(mut o, mut pen, l.title.printed().line(line), MARGIN, ty, true, maps)
             ty = ty - TITLE_LINE
         }
         o.push_str("ET\n")
@@ -348,15 +515,15 @@ fn draw_page_into(
         if cell.is_empty() { continue }
         let text = header_cells.printed(c)
         if cell.fits(l.rooms[c]) {
-            show_raw(mut o, mut pen, text, l.start(c, HEADER.length(cell.width)), hbase, cell.escape)
+            show_raw(mut o, mut pen, text, l.start(c, HEADER.length(cell.width)), hbase, cell.escape, true, maps)
             continue
         }
-        HEADER.wrap(text, l.rooms[c], 0, l.header_lines, mut spans)
+        wrap_for(t, HEADER, text, l.rooms[c], 0, l.header_lines, mut spans)
         let hy = hbase
         for span in spans {
             let line = text.line(span)
             if span.a < span.b {
-                show_raw(mut o, mut pen, line, l.start(c, HEADER.measure(line)), hy, cell.escape)
+                show_raw(mut o, mut pen, line, l.start(c, measure_for(t, HEADER, line)), hy, cell.escape, true, maps)
             }
             hy = hy - LINE
         }
@@ -368,25 +535,25 @@ fn draw_page_into(
         let rh = row_height(1)
         let y = body_top
         for r in page.a..page.b {
-            emit_body_slice(t, l, t.row(r), Slice { row: r, from: 0, to: 1, resume: 0 }, y, mut o, mut pen, mut spans, mut green, mut red)
+            emit_body_slice(t, l, t.row(r), Slice { row: r, from: 0, to: 1, resume: 0 }, y, mut o, mut pen, mut spans, mut green, mut red, maps)
             y = y - rh
         }
     } else {
         let y = body_top
         for s in l.slices.view_of()[page.a..page.b] {
             let sh = row_height(s.to - s.from)
-            emit_body_slice(t, l, t.row(s.row), s, y, mut o, mut pen, mut spans, mut green, mut red)
+            emit_body_slice(t, l, t.row(s.row), s, y, mut o, mut pen, mut spans, mut green, mut red, maps)
             y = y - sh
         }
     }
 
     if green.len() > 0 {
         fill(mut o, GREEN)
-        for item in green { show_raw(mut o, mut pen, t.printed(item.cell), item.x, item.y, item.cell.escape) }
+        for item in green { show_raw(mut o, mut pen, t.printed(item.cell), item.x, item.y, item.cell.escape, false, maps) }
     }
     if red.len() > 0 {
         fill(mut o, RED)
-        for item in red { show_raw(mut o, mut pen, t.printed(item.cell), item.x, item.y, item.cell.escape) }
+        for item in red { show_raw(mut o, mut pen, t.printed(item.cell), item.x, item.y, item.cell.escape, false, maps) }
     }
 
     label.clear()
@@ -394,10 +561,18 @@ fn draw_page_into(
     label.push_str(" / ")
     label.push_u64(l.pages.len())
     o.push_str("0.36 0.42 0.52 rg ")
-    let number = Printed { bytes: label.view_of() }
-    show_raw(mut o, mut pen, number, l.width - MARGIN - BODY.measure(number), MARGIN, false)
+    if t.font is .Some(f) {
+        let units = std.bytes.Bytes.new()
+        for c in label.view_of() { push_unit(mut units, f.glyph(c.to_u32())) }
+        let number = Printed { bytes: units.view_of() }
+        let w = BODY.length(width_face(f.view(), number.bytes))
+        show_raw(mut o, mut pen, number, l.width - MARGIN - w, MARGIN, false, false, maps)
+    } else {
+        let number = Printed { bytes: label.view_of() }
+        show_raw(mut o, mut pen, number, l.width - MARGIN - BODY.measure(number), MARGIN, false, false, maps)
+    }
 
-    emit_badges(t, mut o, mut pen, badges.view_of())
+    emit_badges(t, mut o, mut pen, badges.view_of(), maps)
     o.push_str("ET\n")
 }
 
@@ -420,13 +595,18 @@ fn push_xref_offset(mut o: std.bytes.Bytes, v: u64) {
     o.push_str(" 00000 n \n")
 }
 
-fn assemble(batches: [StreamBatch], l: Layout, logo: Option<Logo>, title: str) -> Vec<u8> {
+fn assemble(batches: [StreamBatch], l: Layout, logo: Option<Logo>, title: str, fonts: FontEmit) -> Vec<u8> {
     let n_pages = 0u64
     let size = 4096u64
     for b in batches {
         n_pages = n_pages + b.lens.len()
         size = size + b.data.len() + b.lens.len() * 320
     }
+    let separate_bold = fonts.present && fonts.bold is .Some(_)
+    let n_faces = if fonts.present { if separate_bold { 2u64 } else { 1u64 } } else { 0u64 }
+    let info_obj = if fonts.present { 3 + n_faces * 6 } else { 5u64 }
+    let pages_start = info_obj + 1
+    let bold_obj = if separate_bold { 9u64 } else { 3u64 }
     let o = std.bytes.Bytes.with_capacity(size)
     let at: Vec<u64> = Vec.with_capacity(6 + 2 * n_pages + 2)
     o.push_str("%PDF-1.4\n%")
@@ -438,24 +618,31 @@ fn assemble(batches: [StreamBatch], l: Layout, logo: Option<Logo>, title: str) -
     o.push_str("<</Type/Pages/MediaBox[0 0 ")
     num(mut o, l.width)
     num(mut o, l.height)
-    o.push_str("]/Resources<</Font<</R 3 0 R/B 4 0 R>>")
+    o.push_str("]/Resources<</Font<</R 3 0 R/B ")
+    o.push_u64(if fonts.present { bold_obj } else { 4u64 })
+    o.push_str(" 0 R>>")
     if logo is .Some(_) {
         o.push_str("/XObject<</L ")
-        o.push_u64(6 + 2 * n_pages)
+        o.push_u64(pages_start + 2 * n_pages)
         o.push_str(" 0 R>>")
     }
     o.push_str(">>/Count ")
     o.push_u64(n_pages)
     o.push_str("/Kids[")
     for k in 0u64..n_pages {
-        o.push_u64(6 + 2 * k)
+        o.push_u64(pages_start + 2 * k)
         o.push_str(" 0 R ")
     }
     o.push_str("]>>\nendobj\n")
-    begin(mut o, mut at)
-    o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>\nendobj\n")
-    begin(mut o, mut at)
-    o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>\nendobj\n")
+    if fonts.present {
+        push_face_objects(mut o, mut at, fonts.regular, 3, "Inkvein-Regular")
+        if fonts.bold is .Some(bf) { push_face_objects(mut o, mut at, bf, 9, "Inkvein-Bold") }
+    } else {
+        begin(mut o, mut at)
+        o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>\nendobj\n")
+        begin(mut o, mut at)
+        o.push_str("<</Type/Font/Subtype/Type1/BaseFont/Helvetica-Bold/Encoding/WinAnsiEncoding>>\nendobj\n")
+    }
     begin(mut o, mut at)
     o.push_str("<</Producer(Inkvein)")
     if !title.is_empty() {
@@ -488,7 +675,9 @@ fn assemble(batches: [StreamBatch], l: Layout, logo: Option<Logo>, title: str) -
     for v in at { push_xref_offset(mut o, v) }
     o.push_str("trailer<</Size ")
     o.push_u64(at.len() + 1)
-    o.push_str("/Root 1 0 R/Info 5 0 R>>\nstartxref\n")
+    o.push_str("/Root 1 0 R/Info ")
+    o.push_u64(info_obj)
+    o.push_str(" 0 R>>\nstartxref\n")
     o.push_u64(xref)
     o.push_str("\n%%EOF\n")
     std.bytes.Bytes.into_vec(move o)
@@ -545,4 +734,114 @@ fn push_hex4(mut o: std.bytes.Bytes, v: u32) {
         let d = ((v >> shift) & 15).to_u8()
         o.push_byte(if d < 10u8 { 48u8 + d } else { 55u8 + d })
     }
+}
+
+fn push_utf16_cp(mut o: std.bytes.Bytes, cp: u32) {
+    if cp >= 65536 {
+        push_hex4(mut o, 55296 + ((cp - 65536) >> 10))
+        push_hex4(mut o, 56320 + ((cp - 65536) & 1023))
+    } else {
+        push_hex4(mut o, cp)
+    }
+}
+
+/// The `ToUnicode` CMap for a face: CID → UTF-16BE of its codepoint.
+fn to_unicode_cmap(face: FaceEmit) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    o.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def\n/CMapName/Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n")
+    let i = 0u64
+    let n = face.cps_by_cid.len()
+    while i < n {
+        let count = least(100, n - i)
+        o.push_u64(count)
+        o.push_str(" beginbfchar\n")
+        for k in i..i + count {
+            o.push_byte('<')
+            push_hex4(mut o, k.to_u32())
+            o.push_str("> <")
+            push_utf16_cp(mut o, face.cps_by_cid[k])
+            o.push_str(">\n")
+        }
+        o.push_str("endbfchar\n")
+        i = i + count
+    }
+    o.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    std.bytes.Bytes.into_vec(move o)
+}
+
+/// Writes the six objects of one embedded face starting at `base`:
+/// Type0, CIDFontType2, FontDescriptor, the subset font file, the
+/// CIDToGIDMap, and the ToUnicode CMap.
+fn push_face_objects(mut o: std.bytes.Bytes, mut at: Vec<u64>, face: FaceEmit, base: u64, name: str) {
+    begin(mut o, mut at)
+    o.push_str("<</Type/Font/Subtype/Type0/BaseFont/")
+    o.push_str(name)
+    o.push_str("/Encoding/Identity-H/DescendantFonts[")
+    o.push_u64(base + 1)
+    o.push_str(" 0 R]/ToUnicode ")
+    o.push_u64(base + 5)
+    o.push_str(" 0 R>>\nendobj\n")
+
+    begin(mut o, mut at)
+    o.push_str("<</Type/Font/Subtype/CIDFontType2/BaseFont/")
+    o.push_str(name)
+    o.push_str("/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor ")
+    o.push_u64(base + 2)
+    o.push_str(" 0 R/DW 1000/CIDToGIDMap ")
+    o.push_u64(base + 4)
+    o.push_str(" 0 R/W[1[")
+    let i = 0u64
+    for w in face.widths_by_cid {
+        if i > 0 && i % 100 == 0 { o.push_str("\n") }
+        o.push_u64(w.to_u64())
+        o.push_str(" ")
+        i = i + 1
+    }
+    o.push_str("]]>>\nendobj\n")
+
+    begin(mut o, mut at)
+    o.push_str("<</Type/FontDescriptor/FontName/")
+    o.push_str(name)
+    o.push_str("/Flags 4/FontBBox[")
+    o.push_i64(face.bb_xmin)
+    o.push_str(" ")
+    o.push_i64(face.bb_ymin)
+    o.push_str(" ")
+    o.push_i64(face.bb_xmax)
+    o.push_str(" ")
+    o.push_i64(face.bb_ymax)
+    o.push_str("]/ItalicAngle 0/Ascent ")
+    o.push_i64(face.ascent)
+    o.push_str("/Descent ")
+    o.push_i64(face.descent)
+    o.push_str("/CapHeight ")
+    o.push_i64(if face.bb_ymax > 0 { face.bb_ymax } else { face.ascent })
+    o.push_str("/StemV 80/FontFile2 ")
+    o.push_u64(base + 3)
+    o.push_str(" 0 R>>\nendobj\n")
+
+    begin(mut o, mut at)
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let comp: Vec<u8> = Vec.with_capacity(face.subset.len() / 2 + 64)
+    let written = std.compress.deflate.deflate_zlib_level_with_scratch_into(face.subset.view_of(), 6u8, mut scratch, mut comp)
+    o.push_str("<</Filter/FlateDecode/Length ")
+    o.push_u64(written)
+    o.push_str("/Length1 ")
+    o.push_u64(face.subset.len())
+    o.push_str(">>stream\n")
+    o.push_bytes(comp.view_of())
+    o.push_str("\nendstream\nendobj\n")
+
+    begin(mut o, mut at)
+    let mapping = std.bytes.Bytes.new()
+    for ng in face.cid_to_subgid {
+        mapping.push_byte(((ng >> 8) & 255).to_u8())
+        mapping.push_byte((ng & 255).to_u8())
+    }
+    o.push_str("<<")
+    push_stream(mut o, mapping.view_of())
+
+    begin(mut o, mut at)
+    o.push_str("<<")
+    push_stream(mut o, to_unicode_cmap(face).view_of())
 }

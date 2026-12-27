@@ -81,6 +81,8 @@ pub enum Error {
     NoColumn { name: str }
     /// The logo is not an image Inkvein can read.
     BadLogo
+    /// The font is not a TrueType font Inkvein can read.
+    BadFont
     /// Some column would be too narrow for more than a letter per line.
     TooManyColumns
 }
@@ -103,7 +105,7 @@ enum Look {
 const MAX_BADGE_COLORS: u64 = 64
 
 fn find_column(t: Table, name: str) -> u64 fails { Error } {
-    let want = Name.of(name)
+    let want = name_for(t, name, true)
     let header = t.header()
     for c in 0u64..header.len() { if t.says(header.cell(c), want) { return c } }
     fail Error.NoColumn { name: name.clone() }
@@ -124,9 +126,9 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
         let tints: Vec<Color> = []
         let widths: Vec<i64> = []
         for pair in b.colors {
-            let n = Name.of(pair.0)
+            let n = name_for(t, pair.0, false)
             let col = pair.1.readable()
-            widths.push(badge_width(n.printed()))
+            widths.push(badge_width(t, n.printed()))
             names.push(move n)
             colors.push(col)
             tints.push(col.tint(13))
@@ -147,7 +149,7 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
             if known { continue }
             let n = t.name(cell)
             let col = palette[next % palette.len()]
-            widths.push(badge_width(n.printed()))
+            widths.push(badge_width(t, n.printed()))
             names.push(move n)
             colors.push(col)
             tints.push(col.tint(13))
@@ -161,5 +163,10 @@ fn looks(t: Table, opts: Options) -> Vec<Look> fails { Error } {
 /// Red for a figure below zero, green above it, nothing for the rest.
 fn sign_color(t: Printed) -> Option<Color> {
     let sign = t.sign()
+    if sign == 0 { .None } else if sign < 0 { .Some(RED) } else { .Some(GREEN) }
+}
+
+fn sign_color_for(t: Table, p: Printed) -> Option<Color> {
+    let sign = sign_for(t, p)
     if sign == 0 { .None } else if sign < 0 { .Some(RED) } else { .Some(GREEN) }
 }

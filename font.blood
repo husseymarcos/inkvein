@@ -1,0 +1,729 @@
+namespace inkvein
+
+/// Big-endian readers. Callers in `Font.parse` check bounds first; `glyph`
+/// rechecks the one position that depends on the font's own tables.
+fn be16(d: [u8], at: u64) -> u32 { (d[at].to_u32() << 8) | d[at + 1].to_u32() }
+
+fn be16s(d: [u8], at: u64) -> i64 {
+    let v = be16(d, at)
+    if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+}
+
+fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32()
+}
+
+fn push_be16(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn patch_be16(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = ((v >> 8) & 255).to_u8()
+    out[at + 1] = (v & 255).to_u8()
+}
+
+fn patch_be32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = ((v >> 24) & 255).to_u8()
+    out[at + 1] = ((v >> 16) & 255).to_u8()
+    out[at + 2] = ((v >> 8) & 255).to_u8()
+    out[at + 3] = (v & 255).to_u8()
+}
+
+/// 1000-em units, rounded to nearest.
+fn scale1000(v: i64, upm: u32) -> i64 { (v * 1000 + upm.to_i64() / 2) / upm.to_i64() }
+
+/// A parsed TrueType font: codepoint → glyph through `cmap`, advances scaled
+/// to 1/1000 em, and the table offsets subsetting needs. CFF-flavored
+/// OpenType and TrueType collections are not TrueType outlines and are
+/// refused by `Font.parse`.
+pub struct Font {
+    data: Vec<u8>
+    num_glyphs: u32
+    units_per_em: u32
+    /// Scaled to 1/1000 em.
+    ascent: i64
+    descent: i64
+    bb_xmin: i64
+    bb_ymin: i64
+    bb_xmax: i64
+    bb_ymax: i64
+    /// Advance per glyph, scaled to 1/1000 em.
+    widths: Vec<u32>
+    /// Advance and left side bearing as stored, for subsetting `hmtx`.
+    advances: Vec<u32>
+    lsbs: Vec<i64>
+    /// Glyphs for space, newline and `?`; `space_gid` is `0xFFFFFFFF` when
+    /// the font has no space, `newline_gid` is `0xFFFF` when it has no
+    /// newline glyph (both are wrap markers, never real glyphs then).
+    space_gid: u32
+    newline_gid: u32
+    question_gid: u32
+    /// Format 4 segments, when the chosen cmap is not format 12.
+    seg_start: Vec<u32>
+    seg_end: Vec<u32>
+    seg_delta: Vec<i64>
+    /// Absolute position of each segment's `idRangeOffset` word, and its value.
+    seg_roff_at: Vec<u32>
+    seg_roff: Vec<u32>
+    /// Format 12 groups, when the chosen cmap is format 12.
+    grp_start: Vec<u32>
+    grp_end: Vec<u32>
+    grp_gid: Vec<u32>
+    use_groups: bool
+    /// Codepoint → glyph for the BMP, built once at parse so `glyph` is O(1)
+    /// for nearly every character. Empty in `Font.empty`.
+    bmp: Vec<u32>
+    /// Glyphs of `0`-`9` and of `. , - + % $ €` that exist, for figure and
+    /// sign checks; `minus_gid`/`zero_gid` are 0 when absent.
+    digit_gids: Vec<u32>
+    mark_gids: Vec<u32>
+    minus_gid: u32
+    zero_gid: u32
+    head_off: u32
+    head_len: u32
+    maxp_off: u32
+    maxp_len: u32
+    hhea_off: u32
+    hhea_len: u32
+    hmtx_off: u32
+    glyf_off: u32
+    glyf_len: u32
+    loca_off: u32
+    index_long: bool
+}
+
+fn Font.empty() -> Font {
+    return Font {
+        data: [], num_glyphs: 0, units_per_em: 0, ascent: 0, descent: 0,
+        bb_xmin: 0, bb_ymin: 0, bb_xmax: 0, bb_ymax: 0,
+        widths: [], advances: [], lsbs: [],
+        space_gid: 0xFFFFFFFF, newline_gid: 0xFFFF, question_gid: 0,
+        seg_start: [], seg_end: [], seg_delta: [], seg_roff_at: [], seg_roff: [],
+        grp_start: [], grp_end: [], grp_gid: [], use_groups: false,
+        bmp: [], digit_gids: [], mark_gids: [], minus_gid: 0, zero_gid: 0,
+        head_off: 0, head_len: 0, maxp_off: 0, maxp_len: 0, hhea_off: 0, hhea_len: 0,
+        hmtx_off: 0, glyf_off: 0, glyf_len: 0, loca_off: 0, index_long: false,
+    }
+}
+
+/// One directory entry: `(offset, length)` inside the font bytes, or none.
+fn find_table(data: [u8], n_tables: u32, tag: u32) -> Option<(u32, u32)> {
+    for i in 0u64..n_tables.to_u64() {
+        let at = 12 + i * 16
+        if be32(data, at) == tag { return .Some((be32(data, at + 8), be32(data, at + 12))) }
+    }
+    .None
+}
+
+pub fn Font.parse(bytes: [u8]) -> Option<Font> {
+    if bytes.len() < 12 { return .None }
+    let flavor = be32(bytes, 0)
+    // TrueType outlines only: 0x00010000, or the Mac 'true' flavor.
+    if flavor != 0x00010000 && flavor != 0x74727565 { return .None }
+    let n_tables = be16(bytes, 4)
+    if n_tables == 0 || 12 + n_tables.to_u64() * 16 > bytes.len() { return .None }
+    let head = find_table(bytes, n_tables, 0x68656164)?
+    let maxp = find_table(bytes, n_tables, 0x6D617870)?
+    let hhea = find_table(bytes, n_tables, 0x68686561)?
+    let hmtx = find_table(bytes, n_tables, 0x686D7478)?
+    let cmap_t = find_table(bytes, n_tables, 0x636D6170)?
+    let glyf = find_table(bytes, n_tables, 0x676C7966)?
+    let loca = find_table(bytes, n_tables, 0x6C6F6361)?
+    let tables = [head, maxp, hhea, hmtx, cmap_t, glyf, loca]
+    for t in tables {
+        if t.0.to_u64() + t.1.to_u64() > bytes.len() { return .None }
+    }
+    if head.1 < 54 || maxp.1 < 6 || hhea.1 < 36 || cmap_t.1 < 4 { return .None }
+    let upm = be16(bytes, head.0.to_u64() + 18)
+    if upm == 0 { return .None }
+    let loca_fmt = be16s(bytes, head.0.to_u64() + 50)
+    if loca_fmt != 0 && loca_fmt != 1 { return .None }
+    let num_glyphs = be16(bytes, maxp.0.to_u64() + 4)
+    if num_glyphs == 0 { return .None }
+    let num_h = be16(bytes, hhea.0.to_u64() + 34)
+    if num_h == 0 || num_h > num_glyphs { return .None }
+    if hmtx.1.to_u64() < num_h.to_u64() * 4 + (num_glyphs - num_h).to_u64() * 2 { return .None }
+    if loca.1.to_u64() < (if loca_fmt == 1 { num_glyphs.to_u64() + 1 } else { 0 }) * 4 { return .None }
+    if loca_fmt == 0 && loca.1.to_u64() < (num_glyphs.to_u64() + 1) * 2 { return .None }
+
+    let widths: Vec<u32> = Vec.with_capacity(num_glyphs.to_u64())
+    let advances: Vec<u32> = Vec.with_capacity(num_glyphs.to_u64())
+    let lsbs: Vec<i64> = Vec.with_capacity(num_glyphs.to_u64())
+    for g in 0u64..num_glyphs.to_u64() {
+        let adv = if g < num_h.to_u64() {
+            be16(bytes, hmtx.0.to_u64() + g * 4)
+        } else {
+            be16(bytes, hmtx.0.to_u64() + (num_h.to_u64() - 1) * 4)
+        }
+        let lsb = if g < num_h.to_u64() {
+            be16s(bytes, hmtx.0.to_u64() + g * 4 + 2)
+        } else {
+            be16s(bytes, hmtx.0.to_u64() + num_h.to_u64() * 4 + (g - num_h.to_u64()) * 2)
+        }
+        advances.push(adv)
+        lsbs.push(lsb)
+        widths.push(scale1000(adv.to_i64(), upm).to_u32())
+    }
+
+    // Pick a Unicode cmap: prefer (3,10), then any (0,*), then (3,1);
+    // format 12 covers astral codepoints, format 4 is the BMP fallback.
+    let cmap_base = cmap_t.0.to_u64()
+    let n_enc = be16(bytes, cmap_base + 2)
+    if 4 + n_enc.to_u64() * 8 > cmap_t.1.to_u64() { return .None }
+    let best_score = -1i64
+    let best_fmt = 0u32
+    let best_at = 0u64
+    for i in 0u64..n_enc.to_u64() {
+        let rec = cmap_base + 4 + i * 8
+        let platform = be16(bytes, rec)
+        let encoding = be16(bytes, rec + 2)
+        let sub = cmap_base + be32(bytes, rec + 4).to_u64()
+        if sub + 2 > cmap_base + cmap_t.1.to_u64() { continue }
+        let fmt = be16(bytes, sub)
+        if fmt != 12 && fmt != 4 { continue }
+        let score = if platform == 3 && encoding == 10 {
+            3
+        } else if platform == 0 {
+            2
+        } else if platform == 3 && encoding == 1 {
+            1
+        } else {
+            0
+        }
+        if score > best_score {
+            best_score = score
+            best_fmt = fmt
+            best_at = sub
+        }
+    }
+    if best_fmt == 0 { return .None }
+    let seg_start: Vec<u32> = []
+    let seg_end: Vec<u32> = []
+    let seg_delta: Vec<i64> = []
+    let seg_roff_at: Vec<u32> = []
+    let seg_roff: Vec<u32> = []
+    let grp_start: Vec<u32> = []
+    let grp_end: Vec<u32> = []
+    let grp_gid: Vec<u32> = []
+    let use_groups = best_fmt == 12
+    let cmap_end = cmap_base + cmap_t.1.to_u64()
+    if use_groups {
+        if best_at + 16 > cmap_end { return .None }
+        let n_groups = be32(bytes, best_at + 12)
+        if best_at + 16 + n_groups.to_u64() * 12 > cmap_end { return .None }
+        for g in 0u64..n_groups.to_u64() {
+            let at = best_at + 16 + g * 12
+            grp_start.push(be32(bytes, at))
+            grp_end.push(be32(bytes, at + 4))
+            grp_gid.push(be32(bytes, at + 8))
+        }
+    } else {
+        if best_at + 14 > cmap_end { return .None }
+        let seg_count = be16(bytes, best_at + 6) / 2
+        if seg_count == 0 { return .None }
+        let segs_end = best_at + 16 + seg_count.to_u64() * 8
+        if segs_end > cmap_end { return .None }
+        let ends_at = best_at + 14
+        let starts_at = ends_at + seg_count.to_u64() * 2 + 2
+        let deltas_at = starts_at + seg_count.to_u64() * 2
+        let roffs_at = deltas_at + seg_count.to_u64() * 2
+        for s in 0u64..seg_count.to_u64() {
+            seg_end.push(be16(bytes, ends_at + s * 2))
+            seg_start.push(be16(bytes, starts_at + s * 2))
+            seg_delta.push(be16s(bytes, deltas_at + s * 2))
+            seg_roff_at.push((roffs_at + s * 2).to_u32())
+            seg_roff.push(be16(bytes, roffs_at + s * 2))
+        }
+    }
+
+    let f = Font {
+        data: bytes.to_vec(),
+        num_glyphs: num_glyphs,
+        units_per_em: upm,
+        ascent: scale1000(be16s(bytes, hhea.0.to_u64() + 4), upm),
+        descent: scale1000(be16s(bytes, hhea.0.to_u64() + 6), upm),
+        bb_xmin: scale1000(be16s(bytes, head.0.to_u64() + 36), upm),
+        bb_ymin: scale1000(be16s(bytes, head.0.to_u64() + 38), upm),
+        bb_xmax: scale1000(be16s(bytes, head.0.to_u64() + 40), upm),
+        bb_ymax: scale1000(be16s(bytes, head.0.to_u64() + 42), upm),
+        widths: move widths,
+        advances: move advances,
+        lsbs: move lsbs,
+        space_gid: 0xFFFFFFFF,
+        newline_gid: 0xFFFF,
+        question_gid: 0,
+        seg_start: move seg_start,
+        seg_end: move seg_end,
+        seg_delta: move seg_delta,
+        seg_roff_at: move seg_roff_at,
+        seg_roff: move seg_roff,
+        grp_start: move grp_start,
+        grp_end: move grp_end,
+        grp_gid: move grp_gid,
+        use_groups: use_groups,
+        bmp: [],
+        digit_gids: [],
+        mark_gids: [],
+        minus_gid: 0,
+        zero_gid: 0,
+        head_off: head.0,
+        head_len: head.1,
+        maxp_off: maxp.0,
+        maxp_len: maxp.1,
+        hhea_off: hhea.0,
+        hhea_len: hhea.1,
+        hmtx_off: hmtx.0,
+        glyf_off: glyf.0,
+        glyf_len: glyf.1,
+        loca_off: loca.0,
+        index_long: loca_fmt == 1,
+    }
+    let space = f.glyph(32)
+    if space > 0 { f.space_gid = space }
+    let newline = f.glyph(10)
+    if newline > 0 { f.newline_gid = newline }
+    f.question_gid = f.glyph(63)
+    f.minus_gid = f.glyph(45)
+    f.zero_gid = f.glyph(48)
+    let bmp: Vec<u32> = [0u32 for _ in 0u64..65536]
+    if use_groups {
+        for g in 0u64..f.grp_start.len() {
+            let start = f.grp_start[g]
+            let end = if f.grp_end[g] > 65535 { 65535 } else { f.grp_end[g] }
+            let cp = start
+            while cp <= end {
+                bmp[cp.to_u64()] = f.grp_gid[g] + (cp - start)
+                cp = cp + 1
+            }
+        }
+    } else {
+        for s in 0u64..f.seg_start.len() {
+            let start = f.seg_start[s]
+            let end = if f.seg_end[s] > 65535 { 65535 } else { f.seg_end[s] }
+            let cp = start
+            while cp <= end {
+                bmp[cp.to_u64()] = if f.seg_roff[s] == 0 {
+                    ((cp.to_i64() + f.seg_delta[s]) & 0xFFFF).to_u32()
+                } else {
+                    let pos = f.seg_roff_at[s].to_u64() + f.seg_roff[s].to_u64() + (cp - start).to_u64() * 2
+                    let raw = if pos + 2 <= bytes.len() { be16(bytes, pos) } else { 0 }
+                    if raw == 0 { 0 } else { ((raw.to_i64() + f.seg_delta[s]) & 0xFFFF).to_u32() }
+                }
+                cp = cp + 1
+            }
+        }
+    }
+    f.bmp = move bmp
+    let digit_gids: Vec<u32> = []
+    for cp in 48u32..58u32 {
+        let g = f.glyph(cp)
+        if g > 0 { digit_gids.push(g) }
+    }
+    f.digit_gids = move digit_gids
+    let mark_gids: Vec<u32> = []
+    for cp in [46u32, 44, 45, 43, 37, 36, 8364] {
+        let g = f.glyph(cp)
+        if g > 0 { mark_gids.push(g) }
+    }
+    f.mark_gids = move mark_gids
+    .Some(f)
+}
+
+/// Slice-shaped stand-in for `Font` on hot paths: copying it copies slice
+/// headers, not the font. Everything `glyph_of`/`width_of` needs.
+@derive(Copy)
+struct FontView {
+    bmp: [u32]
+    widths: [u32]
+    data: [u8]
+    grp_start: [u32]
+    grp_end: [u32]
+    grp_gid: [u32]
+    seg_start: [u32]
+    seg_end: [u32]
+    seg_delta: [i64]
+    seg_roff_at: [u32]
+    seg_roff: [u32]
+    digit_gids: [u32]
+    mark_gids: [u32]
+    use_groups: bool
+    space_gid: u32
+    newline_gid: u32
+    question_gid: u32
+    minus_gid: u32
+    zero_gid: u32
+}
+
+fn Font.view(f: Font) -> FontView {
+    return FontView {
+        bmp: f.bmp.view_of(),
+        widths: f.widths.view_of(),
+        data: f.data.view_of(),
+        grp_start: f.grp_start.view_of(),
+        grp_end: f.grp_end.view_of(),
+        grp_gid: f.grp_gid.view_of(),
+        seg_start: f.seg_start.view_of(),
+        seg_end: f.seg_end.view_of(),
+        seg_delta: f.seg_delta.view_of(),
+        seg_roff_at: f.seg_roff_at.view_of(),
+        seg_roff: f.seg_roff.view_of(),
+        digit_gids: f.digit_gids.view_of(),
+        mark_gids: f.mark_gids.view_of(),
+        use_groups: f.use_groups,
+        space_gid: f.space_gid,
+        newline_gid: f.newline_gid,
+        question_gid: f.question_gid,
+        minus_gid: f.minus_gid,
+        zero_gid: f.zero_gid,
+    }
+}
+
+/// The glyph for a codepoint, or 0 (`.notdef`) when the font has none.
+fn glyph_of(v: FontView, cp: u32) -> u32 {
+    if cp < 65536 && v.bmp.len() == 65536 { return v.bmp[cp.to_u64()] }
+    if v.use_groups {
+        let lo = 0u64
+        let hi = v.grp_start.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if cp < v.grp_start[mid] { hi = mid } else { lo = mid + 1 }
+        }
+        if lo == 0 { return 0 }
+        let g = lo - 1
+        if cp > v.grp_end[g] { return 0 }
+        return v.grp_gid[g] + (cp - v.grp_start[g])
+    }
+    let lo = 0u64
+    let hi = v.seg_end.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if cp <= v.seg_end[mid] { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == v.seg_end.len() { return 0 }
+    let s = lo
+    if cp < v.seg_start[s] { return 0 }
+    if v.seg_roff[s] == 0 {
+        return ((cp.to_i64() + v.seg_delta[s]) & 0xFFFF).to_u32()
+    }
+    let pos = v.seg_roff_at[s].to_u64() + v.seg_roff[s].to_u64() + (cp - v.seg_start[s]).to_u64() * 2
+    if pos + 2 > v.data.len() { return 0 }
+    let raw = be16(v.data, pos)
+    if raw == 0 { return 0 }
+    ((raw.to_i64() + v.seg_delta[s]) & 0xFFFF).to_u32()
+}
+
+fn Font.glyph(f: Font, cp: u32) -> u32 {
+    if cp < 65536 && f.bmp.len() == 65536 { return f.bmp[cp.to_u64()] }
+    glyph_of(f.view(), cp)
+}
+
+/// Advance of a glyph in 1/1000 em, through a view.
+fn width_of(v: FontView, gid: u32) -> i64 {
+    if gid.to_u64() < v.widths.len() { v.widths[gid.to_u64()].to_i64() } else { 0 }
+}
+
+/// Advance of a glyph in 1/1000 em.
+fn Font.width(f: Font, gid: u32) -> i64 {
+    if gid.to_u64() < f.widths.len() { f.widths[gid.to_u64()].to_i64() } else { 0 }
+}
+
+/// `(start, end)` of a glyph's outline relative to the `glyf` table.
+fn Font.glyph_range(f: Font, gid: u32) -> (u32, u32) {
+    let g = gid.to_u64()
+    if f.index_long {
+        (be32(f.data.view_of(), f.loca_off.to_u64() + g * 4), be32(f.data.view_of(), f.loca_off.to_u64() + g * 4 + 4))
+    } else {
+        (be16(f.data.view_of(), f.loca_off.to_u64() + g * 2) * 2, be16(f.data.view_of(), f.loca_off.to_u64() + g * 2 + 2) * 2)
+    }
+}
+
+/// Glyphs a composite glyph is built from, recursively collected by the
+/// caller. Empty for simple glyphs.
+fn Font.components(f: Font, gid: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let (a, b) = f.glyph_range(gid)
+    let start = f.glyf_off.to_u64() + a.to_u64()
+    let end = f.glyf_off.to_u64() + b.to_u64()
+    if a == b || start + 10 > end || end > f.data.len() { return out }
+    if be16s(f.data.view_of(), start) >= 0 { return out }
+    let pos = start + 10
+    while pos + 4 <= end {
+        let flags = be16(f.data.view_of(), pos)
+        out.push(be16(f.data.view_of(), pos + 2))
+        pos = pos + 4
+        if flags & 0x0001 != 0 { pos = pos + 4 } else { pos = pos + 2 }
+        if flags & 0x0008 != 0 {
+            pos = pos + 2
+        } else if flags & 0x0040 != 0 {
+            pos = pos + 4
+        } else if flags & 0x0080 != 0 {
+            pos = pos + 8
+        }
+        if flags & 0x0010 == 0 { break }
+    }
+    out
+}
+
+/// For each glyph, the smallest codepoint mapping to it, or `0xFFFFFFFF`.
+fn Font.reverse_cps(f: Font) -> Vec<u32> {
+    let rev: Vec<u32> = [0xFFFFFFFFu32 for _ in 0u64..f.num_glyphs.to_u64()]
+    if f.use_groups {
+        for g in 0u64..f.grp_start.len() {
+            let cp = f.grp_start[g]
+            while cp <= f.grp_end[g] {
+                let gid = f.grp_gid[g] + (cp - f.grp_start[g])
+                if gid > 0 && gid < f.num_glyphs && cp < rev[gid.to_u64()] { rev[gid.to_u64()] = cp }
+                cp = cp + 1
+            }
+        }
+        return rev
+    }
+    for s in 0u64..f.seg_start.len() {
+        let cp = f.seg_start[s]
+        while cp <= f.seg_end[s] {
+            let gid = f.glyph(cp)
+            if gid > 0 && gid < f.num_glyphs && cp < rev[gid.to_u64()] { rev[gid.to_u64()] = cp }
+            cp = cp + 1
+        }
+    }
+    rev
+}
+
+/// The OpenType table checksum: big-endian words summed mod 2^32, the last
+/// word zero-padded.
+fn table_checksum(d: [u8]) -> u32 {
+    let sum = 0u64
+    let i = 0u64
+    while i + 4 <= d.len() {
+        sum = sum + be32(d, i).to_u64()
+        i = i + 4
+    }
+    if i < d.len() {
+        let v = 0u32
+        for k in i..d.len() { v = v * 256 + d[k].to_u32() }
+        let pad = 4 - (d.len() - i)
+        for _ in 0u64..pad { v = v * 256 }
+        sum = sum + v.to_u64()
+    }
+    (sum % 4294967296).to_u32()
+}
+
+/// Sorts `(codepoint, glyph)` pairs by codepoint: two 16-bit radix passes.
+fn sort_pairs(move vs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let pass = 0u64
+    while pass < 2 {
+        let shift = (pass * 16).to_u32()
+        let counts: Vec<u32> = [0u32 for _ in 0u64..65536]
+        for p in vs { let k = ((p.0 >> shift) & 0xFFFF).to_u64(); counts[k] = counts[k] + 1 }
+        let pos: Vec<u32> = [0u32 for _ in 0u64..65536]
+        let running = 0u32
+        for k in 0u64..65536 {
+            pos[k] = running
+            running = running + counts[k]
+        }
+        let out: Vec<(u32, u32)> = [(0u32, 0u32) for _ in 0u64..vs.len()]
+        for p in vs {
+            let k = ((p.0 >> shift) & 0xFFFF).to_u64()
+            out[pos[k].to_u64()] = p
+            pos[k] = pos[k] + 1
+        }
+        vs = out
+        pass = pass + 1
+    }
+    vs
+}
+
+struct SubTable { tag: u32, data: Vec<u8> }
+
+/// A font subset: the new font bytes, and where each old glyph went
+/// (`0xFFFFFFFF` when it was left out).
+struct Subset { bytes: Vec<u8>, old_to_new: Vec<u32> }
+
+/// Copies as a `Vec` the bytes `a..b` of `d`.
+fn copy_range(d: [u8], a: u64, b: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b - a)
+    for i in a..b { out.push(d[i]) }
+    out
+}
+
+/// Builds a subset font holding `.notdef`, the used glyphs (`used`, sorted
+/// ascending) and every glyph their outlines are built from. Glyphs keep
+/// ascending old-ID order in the subset; composite components are
+/// rewritten to the new IDs.
+fn Font.subset(f: Font, used: [u32]) -> Subset {
+    let mark: Vec<u8> = [0u8 for _ in 0u64..f.num_glyphs.to_u64()]
+    let work: Vec<u32> = []
+    if f.num_glyphs > 0 {
+        mark[0] = 1
+        work.push(0)
+    }
+    for g in used {
+        if g > 0 && g < f.num_glyphs && mark[g.to_u64()] == 0 {
+            mark[g.to_u64()] = 1
+            work.push(g)
+        }
+    }
+    let read = 0u64
+    while read < work.len() {
+        let gid = work[read]
+        read = read + 1
+        for c in f.components(gid) {
+            if c > 0 && c < f.num_glyphs && mark[c.to_u64()] == 0 {
+                mark[c.to_u64()] = 1
+                work.push(c)
+            }
+        }
+    }
+    let old_to_new: Vec<u32> = [0xFFFFFFFFu32 for _ in 0u64..f.num_glyphs.to_u64()]
+    let order: Vec<u32> = []
+    for g in 0u64..f.num_glyphs.to_u64() {
+        if mark[g] == 1 {
+            old_to_new[g] = order.len().to_u32()
+            order.push(g.to_u32())
+        }
+    }
+    let new_count = order.len().to_u32()
+
+    let glyf_out: Vec<u8> = []
+    let offsets: Vec<u32> = []
+    for old in order {
+        offsets.push(glyf_out.len().to_u32())
+        let (a, b) = f.glyph_range(old)
+        if a == b { continue }
+        let start = f.glyf_off.to_u64() + a.to_u64()
+        let end = f.glyf_off.to_u64() + b.to_u64()
+        if f.components(old).len() == 0 {
+            for i in start..end { glyf_out.push(f.data[i]) }
+        } else {
+            let copied = start
+            let p = start + 10
+            for i in copied..p { glyf_out.push(f.data[i]) }
+            copied = p
+            while p + 4 <= end {
+                let flags = be16(f.data.view_of(), p)
+                let comp = be16(f.data.view_of(), p + 2)
+                for i in copied..p + 2 { glyf_out.push(f.data[i]) }
+                push_be16(mut glyf_out, old_to_new[comp.to_u64()])
+                copied = p + 4
+                p = p + 4
+                if flags & 0x0001 != 0 { p = p + 4 } else { p = p + 2 }
+                if flags & 0x0008 != 0 {
+                    p = p + 2
+                } else if flags & 0x0040 != 0 {
+                    p = p + 4
+                } else if flags & 0x0080 != 0 {
+                    p = p + 8
+                }
+                if flags & 0x0010 == 0 { break }
+            }
+            for i in copied..end { glyf_out.push(f.data[i]) }
+        }
+        while glyf_out.len() % 4 != 0 { glyf_out.push(0u8) }
+    }
+    offsets.push(glyf_out.len().to_u32())
+    let loca_out: Vec<u8> = []
+    for o in offsets { push_be32(mut loca_out, o) }
+
+    let hmtx_out: Vec<u8> = []
+    for old in order {
+        push_be16(mut hmtx_out, f.advances[old.to_u64()])
+        push_be16(mut hmtx_out, (f.lsbs[old.to_u64()] & 0xFFFF).to_u32())
+    }
+
+    let rev = f.reverse_cps()
+    let pairs: Vec<(u32, u32)> = []
+    for old in order {
+        let cp = rev[old.to_u64()]
+        if cp != 0xFFFFFFFF { pairs.push((cp, old_to_new[old.to_u64()])) }
+    }
+    let pairs = sort_pairs(move pairs)
+    let groups: Vec<(u32, u32, u32)> = []
+    for pr in pairs {
+        if groups.len() > 0 {
+            let g = groups[groups.len() - 1]
+            if pr.0 == g.1 + 1 && pr.1 == g.2 + (pr.0 - g.0) {
+                groups[groups.len() - 1] = (g.0, pr.0, g.2)
+                continue
+            }
+        }
+        groups.push((pr.0, pr.0, pr.1))
+    }
+    let cmap_out: Vec<u8> = []
+    push_be16(mut cmap_out, 0)
+    push_be16(mut cmap_out, 1)
+    push_be16(mut cmap_out, 3)
+    push_be16(mut cmap_out, 10)
+    push_be32(mut cmap_out, 12)
+    push_be16(mut cmap_out, 12)
+    push_be16(mut cmap_out, 0)
+    push_be32(mut cmap_out, (16 + groups.len() * 12).to_u32())
+    push_be32(mut cmap_out, 0)
+    push_be32(mut cmap_out, groups.len().to_u32())
+    for g in groups {
+        push_be32(mut cmap_out, g.0)
+        push_be32(mut cmap_out, g.1)
+        push_be32(mut cmap_out, g.2)
+    }
+
+    let head_out = copy_range(f.data.view_of(), f.head_off.to_u64(), (f.head_off + f.head_len).to_u64())
+    patch_be32(mut head_out, 8, 0)
+    patch_be16(mut head_out, 50, 1)
+    let maxp_out = copy_range(f.data.view_of(), f.maxp_off.to_u64(), (f.maxp_off + f.maxp_len).to_u64())
+    patch_be16(mut maxp_out, 4, new_count)
+    let hhea_out = copy_range(f.data.view_of(), f.hhea_off.to_u64(), (f.hhea_off + f.hhea_len).to_u64())
+    patch_be16(mut hhea_out, 34, new_count)
+    let post_out: Vec<u8> = [0u8 for _ in 0u64..32]
+    patch_be32(mut post_out, 0, 0x00030000)
+
+    let tables: Vec<SubTable> = [
+        SubTable { tag: 0x636D6170, data: move cmap_out },
+        SubTable { tag: 0x676C7966, data: move glyf_out },
+        SubTable { tag: 0x68656164, data: move head_out },
+        SubTable { tag: 0x68686561, data: move hhea_out },
+        SubTable { tag: 0x686D7478, data: move hmtx_out },
+        SubTable { tag: 0x6C6F6361, data: move loca_out },
+        SubTable { tag: 0x6D617870, data: move maxp_out },
+        SubTable { tag: 0x706F7374, data: move post_out },
+    ]
+    let n = tables.len().to_u32()
+    let out: Vec<u8> = []
+    push_be32(mut out, 0x00010000)
+    push_be16(mut out, n)
+    let pow2 = 1u32
+    let entry_sel = 0u32
+    while pow2 * 2 <= n {
+        pow2 = pow2 * 2
+        entry_sel = entry_sel + 1
+    }
+    push_be16(mut out, pow2 * 16)
+    push_be16(mut out, entry_sel)
+    push_be16(mut out, n * 16 - pow2 * 16)
+    for t in tables {
+        push_be32(mut out, t.tag)
+        push_be32(mut out, 0)
+        push_be32(mut out, 0)
+        push_be32(mut out, t.data.len().to_u32())
+    }
+    let head_pos = 0u64
+    let i = 0u64
+    for t in tables {
+        while out.len() % 4 != 0 { out.push(0u8) }
+        if t.tag == 0x68656164 { head_pos = out.len() }
+        patch_be32(mut out, 12 + i * 16 + 4, table_checksum(t.data.view_of()))
+        patch_be32(mut out, 12 + i * 16 + 8, out.len().to_u32())
+        for b in t.data { out.push(b) }
+        i = i + 1
+    }
+    let sum = table_checksum(out.view_of()).to_u64()
+    let adj = ((0xB1B0AFBAu64 + 4294967296 - sum) % 4294967296).to_u32()
+    patch_be32(mut out, head_pos + 8, adj)
+    return Subset { bytes: move out, old_to_new: move old_to_new }
+}

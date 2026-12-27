@@ -392,3 +392,246 @@ test "render_doc emits a valid PDF from a binary command stream" {
     assert pdf[0] == '%'
     assert pdf.len() > 500
 }
+
+fn tpush16(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+fn tpush32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push((v & 255).to_u8())
+}
+
+/// A tiny TrueType font: `.notdef`, `?`, `A`, `B`, U+6F22, a composite of
+/// `A` and `B`, and U+1F600 (only in the format 12 cmap). Units per em are
+/// 2048, so advances 512/1024/1536/2048 scale to 250/500/750/1000.
+fn make_font(use12: bool, a_adv: u32) -> Vec<u8> {
+    let empty: Vec<u8> = [0u8 for _ in 0u64..10]
+    let composite: Vec<u8> = []
+    tpush16(mut composite, 0xFFFF)
+    for _ in 0u64..8 { composite.push(0u8) }
+    tpush16(mut composite, 0x0011)
+    tpush16(mut composite, 2)
+    tpush32(mut composite, 0)
+    tpush16(mut composite, 0x0001)
+    tpush16(mut composite, 3)
+    tpush32(mut composite, 0)
+    let glyphs: Vec<Vec<u8>> = [empty.clone(), empty.clone(), empty.clone(), empty.clone(), empty.clone(), move composite, empty.clone()]
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    for g in glyphs {
+        tpush16(mut loca, (glyf.len() / 2).to_u32())
+        for b in g { glyf.push(b) }
+        if glyf.len() % 2 == 1 { glyf.push(0u8) }
+    }
+    tpush16(mut loca, (glyf.len() / 2).to_u32())
+
+    let head: Vec<u8> = [0u8 for _ in 0u64..54]
+    head[18] = 8u8
+    let maxp: Vec<u8> = [0u8 for _ in 0u64..32]
+    maxp[1] = 1u8
+    maxp[5] = 7u8
+    let hhea: Vec<u8> = [0u8 for _ in 0u64..36]
+    hhea[4] = 6u8
+    hhea[5] = 102u8
+    hhea[6] = 254u8
+    hhea[7] = 102u8
+    hhea[35] = 7u8
+    let hmtx: Vec<u8> = []
+    for adv in [1024u32, 512, a_adv, 1536, 2048, 1024, 1024] {
+        tpush16(mut hmtx, adv)
+        tpush16(mut hmtx, 0)
+    }
+    let sub: Vec<u8> = []
+    if use12 {
+        tpush16(mut sub, 12)
+        tpush16(mut sub, 0)
+        tpush32(mut sub, 64)
+        tpush32(mut sub, 0)
+        tpush32(mut sub, 4)
+        for grp in [(63u32, 63u32, 1u32), (65, 66, 2), (0x6F22, 0x6F22, 4), (0x1F600, 0x1F600, 6)] {
+            tpush32(mut sub, grp.0)
+            tpush32(mut sub, grp.1)
+            tpush32(mut sub, grp.2)
+        }
+    } else {
+        tpush16(mut sub, 4)
+        tpush16(mut sub, 48)
+        tpush16(mut sub, 0)
+        tpush16(mut sub, 8)
+        tpush16(mut sub, 4)
+        tpush16(mut sub, 2)
+        tpush16(mut sub, 0)
+        for e in [63u32, 66, 0x6F22, 0xFFFF] { tpush16(mut sub, e) }
+        tpush16(mut sub, 0)
+        for s in [63u32, 65, 0x6F22, 0xFFFF] { tpush16(mut sub, s) }
+        for d in [0xFFC2u32, 0xFFC1, 0x90E2, 1] { tpush16(mut sub, d) }
+        for _ in 0u64..4 { tpush16(mut sub, 0) }
+    }
+    let cmap: Vec<u8> = []
+    tpush16(mut cmap, 0)
+    tpush16(mut cmap, 1)
+    tpush16(mut cmap, 3)
+    tpush16(mut cmap, if use12 { 10 } else { 1 })
+    tpush32(mut cmap, 12)
+    for b in sub { cmap.push(b) }
+    let post: Vec<u8> = [0u8 for _ in 0u64..32]
+    post[1] = 3u8
+
+    let tables: Vec<(u32, Vec<u8>)> = [
+        (0x636D6170, move cmap),
+        (0x676C7966, move glyf),
+        (0x68656164, move head),
+        (0x68686561, move hhea),
+        (0x686D7478, move hmtx),
+        (0x6C6F6361, move loca),
+        (0x6D617870, move maxp),
+        (0x706F7374, move post),
+    ]
+    let out: Vec<u8> = []
+    tpush32(mut out, 0x00010000)
+    tpush16(mut out, 8)
+    tpush16(mut out, 0)
+    tpush16(mut out, 0)
+    tpush16(mut out, 0)
+    let offs: Vec<u64> = []
+    for t in tables {
+        tpush32(mut out, t.0)
+        tpush32(mut out, 0)
+        tpush32(mut out, 0)
+        tpush32(mut out, t.1.len().to_u32())
+        offs.push(0)
+    }
+    let i = 0u64
+    for t in tables {
+        while out.len() % 4 != 0 { out.push(0u8) }
+        offs[i] = out.len()
+        for b in t.1 { out.push(b) }
+        i = i + 1
+    }
+    for j in 0u64..8 {
+        let at = 12 + j * 16 + 8
+        let v = offs[j].to_u32()
+        out[at] = ((v >> 24) & 255).to_u8()
+        out[at + 1] = ((v >> 16) & 255).to_u8()
+        out[at + 2] = ((v >> 8) & 255).to_u8()
+        out[at + 3] = (v & 255).to_u8()
+    }
+    out
+}
+
+test "a TrueType font parses, measures and subsets" {
+    let .Some(f) = Font.parse(make_font(false, 1024)) else { assert false; return }
+    assert f.glyph(63) == 1
+    assert f.glyph(65) == 2
+    assert f.glyph(66) == 3
+    assert f.glyph(0x6F22) == 4
+    assert f.glyph(0x500) == 0
+    assert f.width(f.glyph(63)) == 250
+    assert f.width(f.glyph(65)) == 500
+    assert f.width(f.glyph(66)) == 750
+    assert f.width(f.glyph(0x6F22)) == 1000
+    assert Font.parse([1u8, 2, 3]) is .None
+    let sub = f.subset([0u32, 2, 5])
+    assert sub.bytes.len() < f.data.len()
+    let .Some(sf) = Font.parse(sub.bytes.view_of()) else { assert false; return }
+    assert sf.num_glyphs == 4
+    assert sf.glyph(65) > 0 && sf.width(sf.glyph(65)) == 500
+    assert sf.glyph(66) > 0 && sf.width(sf.glyph(66)) == 750
+    assert sf.glyph(0x6F22) == 0
+}
+
+test "a format 12 cmap reaches past the BMP" {
+    let .Some(f) = Font.parse(make_font(true, 1024)) else { assert false; return }
+    assert f.glyph(0x6F22) == 4
+    assert f.glyph(0x1F600) == 6
+    assert f.glyph(0x500) == 0
+}
+
+fn contains_bytes(hay: [u8], needle: str) -> bool {
+    let n = std.bytes.of_str(needle)
+    if n.len() == 0 || n.len() > hay.len() { return false }
+    let i = 0u64
+    while i + n.len() <= hay.len() {
+        let hit = true
+        for k in 0u64..n.len() {
+            if hay[i + k] != n[k] { hit = false; break }
+        }
+        if hit { return true }
+        i = i + 1
+    }
+    false
+}
+
+test "a font prints CJK glyphs instead of question marks" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let t = read_csv_font(std.bytes.of_str("漢,A\n漢,AB\n"), make_font(false, 1024), [])?
+        assert lost_characters(t, "") == 0
+        assert find_column(t, "漢")? == 0
+        let pdf = render(t, Options { title: "漢" })?
+        assert contains_bytes(pdf.view_of(), "/Type0")
+        assert contains_bytes(pdf.view_of(), "ToUnicode")
+        assert contains_bytes(pdf.view_of(), "6F22")
+        assert !contains_bytes(pdf.view_of(), "Helvetica")
+        let plain = read_csv(std.bytes.of_str("漢,A\n漢,AB\n"))?
+        let pdf2 = render(plain, Options {})?
+        assert contains_bytes(pdf2.view_of(), "Helvetica")
+        assert !contains_bytes(pdf2.view_of(), "/Type0")
+    }
+}
+
+test "bold text takes its widths from the bold font" {
+    let t = read_csv_font(std.bytes.of_str("A\nA\n"), make_font(false, 1024), make_font(false, 2048))?
+    assert t.header().cell(0).width == 1000
+    assert t.row(0).cell(0).width == 500
+}
+
+test "glyphs the font lacks count as lost and print as question marks" {
+    let t = read_csv_font(std.bytes.of_str("A\n東京\n"), make_font(false, 1024), [])?
+    assert lost_characters(t, "") == 2
+    let p = t.row(0).printed(0)
+    assert p.bytes.len() == 4 && p.bytes[1] == 1u8 && p.bytes[3] == 1u8
+}
+
+test "names the font can't show only match themselves" {
+    let t = read_csv_font(std.bytes.of_str("東京,大阪\nA,B\n"), make_font(false, 1024), [])?
+    assert find_column(t, "東京")? == 0
+    assert find_column(t, "大阪")? == 1
+    assert lost_characters(t, "") == 4
+}
+
+test "Windows bytes decode through WinAnsi with a font" {
+    let raw: [u8] = [65u8, 10, 129, 10]
+    let t = read_csv_font(raw, make_font(false, 1024), [])?
+    assert lost_characters(t, "") == 1
+    assert t.row(0).printed(0).bytes[1] == 1u8
+}
+
+test "a bad font is an error, not a broken PDF" {
+    let bad = try { read_csv_font(std.bytes.of_str("a\n1\n"), [1u8, 2, 3], [])?; false } catch { Error.BadFont => true, _ => false }
+    assert bad
+}
+
+test "reading with a font on every thread gives the same table" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("n,v\n")
+        for i in 0u64..60u64 {
+            text.push_u64(i)
+            text.push_str(if i % 5 == 0 { ",東京\n" } else if i % 3 == 0 { ",漢\n" } else { ",plain\n" })
+        }
+        let fb = make_font(false, 1024)
+        let a = read_csv_font(text.view_of(), fb.view_of(), [])?
+        let .Some(f) = Font.parse(fb.view_of()) else { assert false; return }
+        let b = read_parts_with(text.view_of(), 7, f, f, true)?
+        assert a.rows() == 60
+        assert a.rows() == b.rows()
+        assert lost_characters(a, "") == lost_characters(b, "")
+        assert same_cells(a, a.header(), b, b.header())
+        for r in 0u64..a.rows() { assert same_cells(a, a.row(r), b, b.row(r)) }
+        assert a.columns == b.columns
+    }
+}

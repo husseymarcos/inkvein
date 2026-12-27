@@ -35,7 +35,8 @@ A number with only money and number marks around it, such as `$ 1.234,50` or `-3
 _Avoid_: Numeric, amount
 
 **Printed text**:
-Text converted to the characters the PDF's fonts have.
+Text converted to the characters the PDF's fonts have: WinAnsi bytes with the
+built-in fonts, glyph units with an embedded font.
 _Avoid_: Encoded text, WinAnsi text
 
 **Lost character**:

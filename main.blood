@@ -9,6 +9,8 @@ const USAGE: str = "usage: inkvein FILE.csv [options]     (FILE may be - to read
   --badge COLUMN    show a column as colored pills; pick colors with
                     --badge Status:Active=green,Lost=red
   --signed COLUMN   green figures above zero, red below
+  --font FONT       TrueType font to embed; its characters print as-is
+  --font-bold FONT  bold face of the font (default: --font)
   --landscape       turn the page sideways
 
   color names: red green blue amber purple teal pink gray navy"
@@ -29,6 +31,20 @@ fn parse_badge(spec: str) -> Option<Badges> {
     .Some(Badges { column: move column, colors: move colors })
 }
 
+/// Reads `data` on every thread, with fonts when given.
+fn read_table(data: [u8], move font: Option<Font>, move font_bold: Option<Font>) -> Table needs { std.tasks.Tasks } fails { csv.Error } {
+    match font {
+        .Some(f) => {
+            let t = read_csv_parallel_font(data, move f, move font_bold)?
+            t
+        }
+        .None => {
+            let t = read_csv_parallel(data)?
+            t
+        }
+    }
+}
+
 /// `Fs.write` makes files only their owner can read; a report is for sharing.
 fn save(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
@@ -42,13 +58,15 @@ pub fn main() -> u8 {
         let input = ""
         let output = ""
         let logo = ""
+        let font_path = ""
+        let font_bold_path = ""
         let opts = Options {}
         let i = 0u64
         while i < args.len() {
             let a = args[i].clone()
             if a == "--landscape" {
                 opts.landscape = true
-            } else if (a == "-o" || a == "--title" || a == "--logo" || a == "--color" || a == "--badge" || a == "--signed") && i + 1 < args.len() {
+            } else if (a == "-o" || a == "--title" || a == "--logo" || a == "--color" || a == "--badge" || a == "--signed" || a == "--font" || a == "--font-bold") && i + 1 < args.len() {
                 i = i + 1
                 let v = args[i].clone()
                 if a == "-o" {
@@ -57,6 +75,10 @@ pub fn main() -> u8 {
                     opts.title = move v
                 } else if a == "--logo" {
                     logo = move v
+                } else if a == "--font" {
+                    font_path = move v
+                } else if a == "--font-bold" {
+                    font_bold_path = move v
                 } else if a == "--signed" {
                     opts.signed.push(move v)
                 } else if a == "--color" {
@@ -85,21 +107,36 @@ pub fn main() -> u8 {
             return 2u8
         }
         if output.is_empty() { output = if input == "-" { "out.pdf" } else { "$input.pdf" } }
+        if font_path.is_empty() { font_path = font_bold_path.clone() }
+        if font_bold_path.is_empty() { font_bold_path = font_path.clone() }
+        let has_font = !font_path.is_empty()
+        let font: Option<Font> = .None
+        let font_bold: Option<Font> = .None
+        if has_font {
+            let bytes = try { std.sys.Fs.read(font_path)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("inkvein: could not read $font_path"); return 1u8 } }
+            let .Some(f) = Font.parse(bytes.view_of()) else { std.sys.Stdio.eprintln("inkvein: $font_path is not a TrueType font it can read"); return 1u8 }
+            font = .Some(move f)
+            if font_bold_path != font_path {
+                let bytes = try { std.sys.Fs.read(font_bold_path)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("inkvein: could not read $font_bold_path"); return 1u8 } }
+                let .Some(b) = Font.parse(bytes.view_of()) else { std.sys.Stdio.eprintln("inkvein: $font_bold_path is not a TrueType font it can read"); return 1u8 }
+                font_bold = .Some(move b)
+            }
+        }
         try {
             let t = if input == "-" {
                 let b = std.bytes.Bytes.new()
                 while std.sys.Stdio.read_in(mut b)? > 0 {}
-                read_csv_parallel(b.view_of())?
+                read_table(b.view_of(), move font, move font_bold)?
             } else {
                 let mapped: Option<std.ReadMap> = try { Option.Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?) } catch { std.sys.IoError { .. } => Option.None }
                 match move mapped {
                     .Some(m) => {
                         defer try { m.close()? } catch { _ => () }
-                        read_csv_parallel(m.view_of())?
+                        read_table(m.view_of(), move font, move font_bold)?
                     }
                     .None => {
                         let data = std.sys.Fs.read(input)?
-                        read_csv_parallel(data)?
+                        read_table(data.view_of(), move font, move font_bold)?
                     }
                 }
             }
@@ -109,7 +146,11 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("$rows rows -> $output")
             let lost = lost_characters(t, opts.title)
             if lost > 0 {
-                std.sys.Stdio.eprintln("warning: $lost characters are not in the built-in fonts and were printed as ?")
+                if has_font {
+                    std.sys.Stdio.eprintln("warning: $lost characters are not in the font and were printed as ?")
+                } else {
+                    std.sys.Stdio.eprintln("warning: $lost characters are not in the built-in fonts and were printed as ?")
+                }
             }
             0u8
         } catch {
@@ -124,6 +165,10 @@ pub fn main() -> u8 {
             }
             Error.BadLogo => {
                 std.sys.Stdio.eprintln("inkvein: $logo is not an image it can read")
+                1u8
+            }
+            Error.BadFont => {
+                std.sys.Stdio.eprintln("inkvein: the font is not a TrueType font it can read")
                 1u8
             }
             Error.TooManyColumns => {

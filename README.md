@@ -66,7 +66,7 @@ standard input.
 ## As a library
 
 ```sh
-blood pkg add github:husseymarcos/inkvein@v0.3.1 --caps .Scheduler
+blood pkg add github:husseymarcos/inkvein@v0.4.0 --caps .Scheduler
 ```
 
 ```blood

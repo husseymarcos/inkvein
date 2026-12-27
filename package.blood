@@ -1,6 +1,6 @@
 Package {
     name: "inkvein"
-    version: "0.3.1"
+    version: "0.4.0"
     entry: "inkvein.main"
     deps: [Dep { name: "csv", source: .Blood }, Dep { name: "image", source: .Blood }]
     ffi: Ffi { symbols: ["inkvein_*"] }

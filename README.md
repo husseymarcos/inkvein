@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/husseymarcos/inkvein.svg)](https://bloodpkg.org/pkg/husseymarcos/inkvein/)
+
 <p align="center">
   <img src="brand/logo.png" alt="Inkvein: a white fountain pen nib with a red drop of ink at the tip" width="160" />
 </p>

@@ -116,7 +116,9 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
     let sum: i64 = 0
     for n in need { sum = sum + n }
     if sum <= total && sum > 0 { return [n + (total - sum) * n / sum for n in need] }
-    let out: Vec<i64> = [0 for _ in need]
+    // -1 marks a column still waiting for its share: a need of 0 is a real
+    // share, not a column that has not been assigned yet.
+    let out: Vec<i64> = [-1 for _ in need]
     let left = total
     let open = need.len().to_i64()
     let again = true
@@ -124,7 +126,7 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
         again = false
         let share = left / open
         for i in 0u64..need.len() {
-            if out[i] == 0 && need[i] <= share {
+            if out[i] < 0 && need[i] <= share {
                 out[i] = need[i]
                 left = left - need[i]
                 open = open - 1
@@ -132,7 +134,7 @@ fn fit_columns(need: [i64], total: i64) -> Vec<i64> {
             }
         }
     }
-    for i in 0u64..need.len() { if out[i] == 0 { out[i] = left / open } }
+    for i in 0u64..need.len() { if out[i] < 0 { out[i] = if open > 0 { left / open } else { 0 } } }
     out
 }
 

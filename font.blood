@@ -300,7 +300,8 @@ pub fn Font.parse(bytes: [u8]) -> Option<Font> {
             let end = if f.grp_end[g] > 65535 { 65535 } else { f.grp_end[g] }
             let cp = start
             while cp <= end {
-                bmp[cp.to_u64()] = f.grp_gid[g] + (cp - start)
+                let gid = f.grp_gid[g].to_u64() + (cp - start).to_u64()
+                bmp[cp.to_u64()] = if gid > 4294967295u64 { 0xFFFFFFFF } else { gid.to_u32() }
                 cp = cp + 1
             }
         }
@@ -399,7 +400,9 @@ fn glyph_of(v: FontView, cp: u32) -> u32 {
         if lo == 0 { return 0 }
         let g = lo - 1
         if cp > v.grp_end[g] { return 0 }
-        return v.grp_gid[g] + (cp - v.grp_start[g])
+        let gid = v.grp_gid[g].to_u64() + (cp - v.grp_start[g]).to_u64()
+        if gid > 4294967295u64 { return 0 }
+        return gid.to_u32()
     }
     let lo = 0u64
     let hi = v.seg_end.len()
@@ -477,10 +480,12 @@ fn Font.reverse_cps(f: Font) -> Vec<u32> {
     let rev: Vec<u32> = [0xFFFFFFFFu32 for _ in 0u64..f.num_glyphs.to_u64()]
     if f.use_groups {
         for g in 0u64..f.grp_start.len() {
+            let end = if f.grp_end[g] > 0x10FFFF { 0x10FFFF } else { f.grp_end[g] }
             let cp = f.grp_start[g]
-            while cp <= f.grp_end[g] {
-                let gid = f.grp_gid[g] + (cp - f.grp_start[g])
-                if gid > 0 && gid < f.num_glyphs && cp < rev[gid.to_u64()] { rev[gid.to_u64()] = cp }
+            while cp <= end {
+                let gid = f.grp_gid[g].to_u64() + (cp - f.grp_start[g]).to_u64()
+                if gid >= f.num_glyphs.to_u64() { break }
+                if gid > 0 && cp < rev[gid] { rev[gid] = cp }
                 cp = cp + 1
             }
         }
@@ -600,6 +605,9 @@ fn Font.subset(f: Font, used: [u32]) -> Subset {
         if a == b { continue }
         let start = f.glyf_off.to_u64() + a.to_u64()
         let end = f.glyf_off.to_u64() + b.to_u64()
+        let limit = least(f.data.len(), f.glyf_off.to_u64() + f.glyf_len.to_u64())
+        if end > limit { end = limit }
+        if end < start { end = start }
         if f.components(old).len() == 0 {
             for i in start..end { glyf_out.push(f.data[i]) }
         } else {
@@ -611,7 +619,8 @@ fn Font.subset(f: Font, used: [u32]) -> Subset {
                 let flags = be16(f.data.view_of(), p)
                 let comp = be16(f.data.view_of(), p + 2)
                 for i in copied..p + 2 { glyf_out.push(f.data[i]) }
-                push_be16(mut glyf_out, old_to_new[comp.to_u64()])
+                let mapped = if comp.to_u64() < old_to_new.len() { old_to_new[comp.to_u64()] } else { 0xFFFFFFFF }
+                push_be16(mut glyf_out, if mapped == 0xFFFFFFFF { 0 } else { mapped })
                 copied = p + 4
                 p = p + 4
                 if flags & 0x0001 != 0 { p = p + 4 } else { p = p + 2 }

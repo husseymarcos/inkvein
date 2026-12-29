@@ -177,7 +177,8 @@ fn Table.name(t: Table, cell: Cell) -> Name {
 }
 
 /// Picks `,`, `;` or tab: whichever the first line with text has most of. Excel writes
-/// `;` wherever the comma is the decimal mark.
+/// `;` wherever the comma is the decimal mark. Lines of only spaces count as
+/// blank, like empty ones.
 fn sniff_delimiter(data: [u8]) -> u8 {
     let comma = 0u64
     let semi = 0u64
@@ -191,7 +192,7 @@ fn sniff_delimiter(data: [u8]) -> u8 {
             if blank { continue }
             break
         }
-        if c != 13u8 { blank = false }
+        if c != 13u8 && c != 32u8 { blank = false }
         if c == ',' { comma = comma + 1 }
         if c == ';' { semi = semi + 1 }
         if c == 9u8 { tab = tab + 1 }
@@ -205,7 +206,83 @@ struct PartResult {
     lost: u64
 }
 
+fn push_cp(mut out: Vec<u8>, cp: u32) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push(((0xC0 | (cp >> 6)) & 255).to_u8())
+        out.push(((0x80 | (cp & 63)) & 255).to_u8())
+    } else if cp < 65536 {
+        out.push(((0xE0 | (cp >> 12)) & 255).to_u8())
+        out.push(((0x80 | ((cp >> 6) & 63)) & 255).to_u8())
+        out.push(((0x80 | (cp & 63)) & 255).to_u8())
+    } else {
+        out.push(((0xF0 | (cp >> 18)) & 255).to_u8())
+        out.push(((0x80 | ((cp >> 12) & 63)) & 255).to_u8())
+        out.push(((0x80 | ((cp >> 6) & 63)) & 255).to_u8())
+        out.push(((0x80 | (cp & 63)) & 255).to_u8())
+    }
+}
+
+fn u16_at(data: [u8], at: u64, little: bool) -> u32 {
+    if little { data[at].to_u32() | (data[at + 1].to_u32() << 8) } else { (data[at].to_u32() << 8) | data[at + 1].to_u32() }
+}
+
+fn u32_at(data: [u8], at: u64, little: bool) -> u32 {
+    if little {
+        data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+    } else {
+        (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+    }
+}
+
+/// `data` recoded as UTF-8 when it starts with a UTF-16 or UTF-32 byte
+/// order mark, or none when it does not. Unpaired surrogates and codepoints
+/// past U+10FFFF become U+FFFD; a trailing partial unit is dropped.
+fn transcode_bom(data: [u8]) -> Option<Vec<u8>> {
+    let utf32 = data.len() >= 4 && ((data[0] == 0xFFu8 && data[1] == 0xFEu8 && data[2] == 0u8 && data[3] == 0u8) || (data[0] == 0u8 && data[1] == 0u8 && data[2] == 0xFEu8 && data[3] == 0xFFu8))
+    let utf16 = data.len() >= 2 && ((data[0] == 0xFFu8 && data[1] == 0xFEu8) || (data[0] == 0xFEu8 && data[1] == 0xFFu8))
+    if !utf32 && !utf16 { return .None }
+    let little = data[0] == 0xFFu8
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if utf32 {
+        let i = 4u64
+        while i + 3 < data.len() {
+            let u = u32_at(data, i, little)
+            i = i + 4
+            push_cp(mut out, if u > 0x10FFFF || (u >= 0xD800 && u <= 0xDFFF) { 0xFFFD } else { u })
+        }
+    } else {
+        let i = 2u64
+        while i + 1 < data.len() {
+            let u = u16_at(data, i, little)
+            i = i + 2
+            let cp = u
+            if u >= 0xD800 && u <= 0xDBFF {
+                cp = 0xFFFD
+                if i + 1 < data.len() {
+                    let v = u16_at(data, i, little)
+                    if v >= 0xDC00 && v <= 0xDFFF {
+                        cp = 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00)
+                        i = i + 2
+                    }
+                }
+            } else if u >= 0xDC00 && u <= 0xDFFF {
+                cp = 0xFFFD
+            }
+            push_cp(mut out, cp)
+        }
+    }
+    .Some(move out)
+}
+
 fn read_csv_with(data: [u8], font: Font, font_bold: Font, has_font: bool) -> Table fails { csv.Error } {
+    let norm = transcode_bom(data)
+    if norm is .Some(u) { return read_csv_with_inner(u.view_of(), font, font_bold, has_font)? }
+    read_csv_with_inner(data, font, font_bold, has_font)?
+}
+
+fn read_csv_with_inner(data: [u8], font: Font, font_bold: Font, has_font: bool) -> Table fails { csv.Error } {
     let opts = csv.Options { delimiter: sniff_delimiter(data) }
     let utf8 = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
     let res = read_part(data, csv.bom_len(data), opts, utf8, true, font, font_bold, has_font)?
@@ -265,6 +342,12 @@ fn read_parts(data: [u8], rows: u64) -> Table needs { std.tasks.Tasks } fails { 
 }
 
 fn read_parts_with(data: [u8], rows: u64, font: Font, font_bold: Font, has_font: bool) -> Table needs { std.tasks.Tasks } fails { csv.Error } {
+    let norm = transcode_bom(data)
+    if norm is .Some(u) { return read_parts_with_inner(u.view_of(), rows, font, font_bold, has_font)? }
+    read_parts_with_inner(data, rows, font, font_bold, has_font)?
+}
+
+fn read_parts_with_inner(data: [u8], rows: u64, font: Font, font_bold: Font, has_font: bool) -> Table needs { std.tasks.Tasks } fails { csv.Error } {
     let opts = csv.Options { delimiter: sniff_delimiter(data) }
     let at: Vec<u64> = []
     // A part can't tell which line of the file a mistake is on; one thread can.

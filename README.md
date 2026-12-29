@@ -22,7 +22,11 @@ inkvein examples/sales.csv -o sales.pdf \
 
 Inkvein works out the rest from the data: column widths, right-aligned figures, text
 wrapping, page breaks, repeated headers and page numbers. It reads UTF-8 and Windows CSV files
-separated by commas, semicolons or tabs.
+separated by commas, semicolons or tabs. UTF-16 and UTF-32 files with a byte-order mark are
+recoded to UTF-8, and stray quotes stay text instead of failing the file. More inputs to try:
+[`examples/unicode.csv`](examples/unicode.csv) (characters the built-in fonts cannot show),
+[`examples/semicolon.csv`](examples/semicolon.csv) (Excel's separator and decimal commas) and
+[`examples/utf16.csv`](examples/utf16.csv).
 
 ## Install
 
@@ -56,12 +60,19 @@ blood build --release -o ~/.local/bin/inkvein
 | `--badge COLUMN` | Shows a column as colored pills. Choose colors with `COLUMN:Value=color,...` |
 | `--signed COLUMN` | Green figures above zero, red below |
 | `--font FONT` | TrueType font to embed (subsetted into the PDF); its characters print as-is |
-| `--font-bold FONT` | Bold face of the font. Default: the `--font` file |
+| `--font-bold FONT` | Bold face of the font. Default: the `--font` file (given alone, it is used for both) |
 | `--landscape` | Turns the page sideways |
+| `-h`, `--help` | Print usage to stdout and exit 0 |
 
 A color is a hex code or one of `red`, `green`, `blue`, `amber`, `purple`, `teal`, `pink`,
-`gray` and `navy`. Repeat `--badge` and `--signed` for more columns. Use `-` as the file to read
-standard input.
+`gray` and `navy` (names ignore case). Repeat `--badge` and `--signed` for more columns. Use `-`
+as the file to read standard input, and put `--` before a file whose name starts with `-`
+(options after it still work). A column or value name containing `,`, `=` or `:` cannot be
+spelled in a `--badge` spec.
+
+Exit status is 0 on success, 1 when the input, logo or font cannot be read or a named column is
+missing, and 2 for usage errors such as an unknown flag or a bad `--color`/`--badge` value. CSV
+mistakes name their line, such as `inkvein: data.csv has a quote that is never closed, on line 12`.
 
 ## As a library
 
@@ -100,14 +111,35 @@ script three times and Inkvein 11 times. Inkvein was timed later, on a similar t
 aren't drawn identically. With a logo, badges and signed figures, Inkvein took 0.03–0.04 s and
 0.2–0.4 s.
 
+To reproduce the Inkvein side anywhere (your numbers will differ):
+[`scripts/bench.sh`](scripts/bench.sh) builds a release binary and times it on generated
+5,000- and 100,000-row tables, plain and styled — try `--rows 2000 --runs 3` for a quick smoke
+run. `blood bench` measures `read_csv` and `render_doc` in-process
+([`benchmarks.blood`](benchmarks.blood)).
+
 ## Limits
 
 - Text uses the PDF's built-in Helvetica, which covers Western European languages. Other
   characters print as `?`, and the command tells you how many. Pass `--font FONT` with a
-  TrueType font to print them as-is; characters the font lacks still print as `?`.
+  TrueType font to print them as-is; characters the font lacks still print as `?`. See
+  [docs/custom-fonts.md](docs/custom-fonts.md) for how font mode works.
 - A file with too many columns to print readably is refused.
 - One table per file, on A4.
 - Blood is in early pre-alpha, so expect this to need updates as the language changes.
+
+## Development
+
+Requires [Blood](https://blood-lang.org) 0.0.22 (see From source above):
+
+```sh
+blood check   # typecheck
+blood test    # unit tests, including the stress suite in stress_tests.blood
+blood lint    # style advice (main has pre-existing warnings; CI does not gate on it)
+scripts/cli-stress.sh            # 63 end-to-end CLI cases (builds a release binary)
+scripts/cli-stress.sh --binary ./inkvein   # reuse an existing binary
+scripts/bench.sh                 # end-to-end timings (see Speed)
+blood bench                      # in-process benchmarks
+```
 
 ## License
 

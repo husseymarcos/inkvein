@@ -24,40 +24,40 @@ lookup goes through the view and a BMP codepoint cache built at parse time.
 ## Problem
 
 Body text can only use the PDF base-14 Helvetica and Helvetica-Bold.
-[fonts.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/fonts.blood:3)
+[fonts.blood](../fonts.blood)
 holds 1/1000-em widths indexed by WinAnsi byte, and
-[text.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/text.blood:58)
+[text.blood](../text.blood)
 maps each codepoint to a WinAnsi byte, drops invisibles, or counts it lost
 and prints `?`. Anything outside WinAnsi — Cyrillic, Greek, CJK, emoji —
 prints as `?`. The document title already escapes this as metadata
-(UTF-16BE hex in [pdf.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/pdf.blood:462)),
+(UTF-16BE hex in [pdf.blood](../pdf.blood)),
 but the title printed on page one does not.
 
 ## How it works today (constraints on the design)
 
 1. **Conversion happens at read time.** `read_part` in
-   [table.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/table.blood:272)
+   [table.blood](../table.blood)
    runs every cell through `TextStyle.push` → `push_printed`, which converts
    UTF-8 (or WinAnsi bytes for non-UTF-8 files) to printed text and
    precomputes each cell's width. Widths are stored packed in the table
    (`widths: Vec<i32>` with `CELL_ESCAPE_BIT`). By render time the original
    codepoints are gone.
 2. **Printed text is one byte per character.**
-   [text.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/text.blood:6)
+   [text.blood](../text.blood)
    defines `Printed { bytes: [u8] }`; wrapping, measuring, figure detection,
    and signing all index single bytes against the Helvetica tables.
 3. **Styles are constants.** `TextStyle { bold, size }` with `HEADER`,
    `BODY`, `TITLE`, `BADGE` constants; `width`/`wrap` pick
    `HELVETICA_BOLD` or `HELVETICA` by the bold flag.
 4. **Emission is two fixed Type1 fonts.** Resources `/R 3 0 R` and
-   `/B 4 0 R` in [pdf.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/pdf.blood:441);
+   `/B 4 0 R` in [pdf.blood](../pdf.blood);
    `show_raw` writes literal `(...)Tj` strings with parenthesis escaping.
    Pages render in parallel batches over a shared `Layout`.
 5. **Name matching survives lost characters via `raws`.** Two column names
    that differ only in characters that print as `?` must still be told apart
-   ([table.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/table.blood:149),
+   ([table.blood](../table.blood),
    exercised by the CJK test in
-   [inkvein_tests.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/inkvein_tests.blood:264)).
+   [inkvein_tests.blood](../inkvein_tests.blood)).
    Any font mode must preserve this.
 6. **There is no font support in the Blood stdlib or its packages**
    (checked `blood guide std` / `blood guide packages`: `pdf` reads PDFs,
@@ -70,8 +70,8 @@ but the title printed on page one does not.
 
 - CLI: `--font PATH` (regular face) and `--font-bold PATH` (optional; when
   omitted, bold text uses the regular face). Bad font files fail like a bad
-  logo: new `Error.BadFont` in [style.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/style.blood:79),
-  message mirroring `BadLogo` in [main.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/main.blood:125).
+  logo: new `Error.BadFont` in [style.blood](../style.blood),
+  message mirroring `BadLogo` in [main.blood](../main.blood).
 - Library: because conversion and measuring happen at read time (constraint
   1), the font is a **read-time** input, not a render option like the logo.
   Add a font-aware read alongside the unchanged `read_csv(data)`:
@@ -82,7 +82,7 @@ but the title printed on page one does not.
   keeps its signature; with a font on the table it counts codepoints the
   font lacks instead of codepoints WinAnsi lacks.
 - The CLI reads the font files once, parses them, and reads the CSV with
-  them ([main.blood](/home/dev/.t3/worktrees/inkvein/t3-85261788-922a41b91983111c/main.blood:88)
+  them ([main.blood](../main.blood)
   gains the two flags; usage text updated).
 
 ### Internal representation: two modes

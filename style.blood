@@ -16,19 +16,21 @@ const INK: Color = Color { r: 33u8, g: 43u8, b: 64u8 }
 const WHITE: Color = Color { r: 255u8, g: 255u8, b: 255u8 }
 
 /// A name (`red`, `green`, `blue`, `amber`, `purple`, `teal`, `pink`, `gray`,
-/// `navy`) or a hex color (`#c5203a`, `#fff`; the `#` is optional).
+/// `navy`; names ignore case) or a hex color (`#c5203a`, `#fff`; the `#` is optional).
 pub fn Color.parse(text: str) -> Option<Color> {
-    if text == "red" { return .Some(RED) }
-    if text == "green" { return .Some(GREEN) }
-    if text == "blue" { return .Some(BLUE) }
-    if text == "amber" { return .Some(AMBER) }
-    if text == "purple" { return .Some(PURPLE) }
-    if text == "teal" { return .Some(TEAL) }
-    if text == "pink" { return .Some(PINK) }
-    if text == "gray" { return .Some(GRAY) }
-    if text == "navy" { return .Some(NAVY) }
-    let digits: Vec<u8> = []
     let bytes = std.bytes.of_str(text)
+    let folded: Vec<u8> = []
+    for c in bytes { folded.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }) }
+    if same(folded.view_of(), std.bytes.of_str("red")) { return .Some(RED) }
+    if same(folded.view_of(), std.bytes.of_str("green")) { return .Some(GREEN) }
+    if same(folded.view_of(), std.bytes.of_str("blue")) { return .Some(BLUE) }
+    if same(folded.view_of(), std.bytes.of_str("amber")) { return .Some(AMBER) }
+    if same(folded.view_of(), std.bytes.of_str("purple")) { return .Some(PURPLE) }
+    if same(folded.view_of(), std.bytes.of_str("teal")) { return .Some(TEAL) }
+    if same(folded.view_of(), std.bytes.of_str("pink")) { return .Some(PINK) }
+    if same(folded.view_of(), std.bytes.of_str("gray")) { return .Some(GRAY) }
+    if same(folded.view_of(), std.bytes.of_str("navy")) { return .Some(NAVY) }
+    let digits: Vec<u8> = []
     for i in 0u64..bytes.len() {
         let c = bytes[i]
         if c == '#' && i == 0 { continue }

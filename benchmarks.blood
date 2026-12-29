@@ -1,0 +1,70 @@
+namespace inkvein
+
+// Library benchmarks for `blood bench`. Each `bench_*` function builds its
+// input once, then repeats one operation per `b.step()`. Run with:
+//   blood bench
+//   blood bench --save before && blood bench --compare before
+// End-to-end command timings live in scripts/bench.sh.
+
+fn bench_u32le(mut buf: std.bytes.Bytes, v: u32) {
+    buf.push_byte((v & 255).to_u8())
+    buf.push_byte(((v >> 8) & 255).to_u8())
+    buf.push_byte(((v >> 16) & 255).to_u8())
+    buf.push_byte(((v >> 24) & 255).to_u8())
+}
+
+fn bench_data(rows: u64) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str("id,name,amount,status,note\n")
+    for i in 0u64..rows {
+        data.push_u64(i + 1)
+        data.push_str(",Item ")
+        data.push_u64(i % 1000)
+        data.push_str(if i % 3 == 0 { ",-12.50" } else if i % 3 == 1 { ",4.75" } else { ",0.00" })
+        data.push_str(if i % 4 == 0 { ",Active,some note text here\n" } else if i % 4 == 1 { ",Lost,another note\n" } else if i % 4 == 2 { ",New,\"quoted, note\"\n" } else { ",At risk,plain\n" })
+    }
+    data
+}
+
+pub fn bench_read_csv(mut b: std.perf.Bencher) -> u64 {
+    let data = bench_data(20000)
+    let acc: u64 = 0u64
+    while b.step() {
+        let n = try { read_csv(data.view_of())?.rows() } catch { csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => 0u64 }
+        acc = acc.wrapping_add(n)
+    }
+    acc
+}
+
+// The parallel read and render paths need `std.tasks.Tasks`, which a
+// bench function cannot provide; scripts/bench.sh covers them end to end
+// through the command, whose main provides the task pool.
+
+pub fn bench_render_doc(mut b: std.perf.Bencher) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    bench_u32le(mut buf, 59528)
+    bench_u32le(mut buf, 84189)
+    bench_u32le(mut buf, 4)
+    buf.push_str("Test")
+    bench_u32le(mut buf, 6)
+    buf.push_str("PayPos")
+    bench_u32le(mut buf, 0)
+    bench_u32le(mut buf, 1)
+    bench_u32le(mut buf, 2)
+    buf.push_byte(1u8)
+    buf.push_byte(16u8)
+    buf.push_byte(36u8)
+    buf.push_byte(78u8)
+    buf.push_byte(8u8)
+    buf.push_byte(1u8)
+    bench_u32le(mut buf, 1600)
+    bench_u32le(mut buf, 3200)
+    bench_u32le(mut buf, 5000)
+    bench_u32le(mut buf, 4)
+    buf.push_str("Hola")
+    let acc: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(render_doc(buf.view_of()).len())
+    }
+    acc
+}

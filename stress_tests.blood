@@ -1,0 +1,533 @@
+namespace inkvein
+
+// Edge cases the main suite does not reach: zero-width columns, truncated
+// UTF-8, hostile font and doc-stream bytes, UTF-16 input, and columns or
+// badges at their limits. Helpers (`lines`, `placed`, `color_of`,
+// `contains_bytes`, `make_font`, `push_u32_le`) live in inkvein_tests.blood.
+
+fn find_seq(hay: [u8], seq: [u8]) -> i64 {
+    if seq.len() == 0 || seq.len() > hay.len() { return -1 }
+    let i = 0u64
+    while i + seq.len() <= hay.len() {
+        let hit = true
+        for k in 0u64..seq.len() {
+            if hay[i + k] != seq[k] { hit = false; break }
+        }
+        if hit { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+fn table_offset(data: [u8], tag: u32) -> u64 {
+    let n = be16(data, 4)
+    for i in 0u64..n.to_u64() {
+        if be32(data, 12 + i * 16) == tag { return be32(data, 12 + i * 16 + 8).to_u64() }
+    }
+    0
+}
+
+/// A synthetic font whose composite glyph points at glyph 9999, which the
+/// font does not have (it has 7 glyphs).
+fn font_bad_composite() -> Vec<u8> {
+    let f = make_font(false, 1024)
+    let at = find_seq(f.view_of(), [0u8, 0x11, 0, 2])
+    assert at >= 0
+    patch_be16(mut f, at.to_u64() + 2, 9999)
+    f
+}
+
+/// A synthetic font whose `loca` entry for glyph 2 points past the file.
+fn font_bad_loca() -> Vec<u8> {
+    let f = make_font(false, 1024)
+    let at = table_offset(f.view_of(), 0x6C6F6361)
+    assert at > 12
+    patch_be16(mut f, at + 4, 0xFF00)
+    patch_be16(mut f, at + 6, 0xFF10)
+    f
+}
+
+/// A format 12 font whose last group starts at glyph 0xFFFFFFFF: reading
+/// the next codepoint in the group overflows a u32.
+fn font12_gid_overflow() -> Vec<u8> {
+    let f = make_font(true, 1024)
+    let at = find_seq(f.view_of(), [0u8, 1, 0xF6, 0])
+    assert at >= 0
+    patch_be32(mut f, at.to_u64() + 4, 0x1F601)
+    patch_be32(mut f, at.to_u64() + 8, 0xFFFFFFFF)
+    f
+}
+
+/// A format 12 font with one group claiming codepoints up to 0xFFFFFFFF.
+fn font12_huge_end() -> Vec<u8> {
+    let f = make_font(true, 1024)
+    let at = find_seq(f.view_of(), [0u8, 0, 0x6F, 0x22, 0, 0, 0x6F, 0x22])
+    assert at >= 0
+    patch_be32(mut f, at.to_u64() + 4, 0xFFFFFFFF)
+    f
+}
+
+/// A format 12 font whose BMP group starts at glyph 0xFFFFFFFF.
+fn font12_bmp_overflow() -> Vec<u8> {
+    let f = make_font(true, 1024)
+    let at = find_seq(f.view_of(), [0u8, 0, 0, 65, 0, 0, 0, 66, 0, 0, 0, 2])
+    assert at >= 0
+    patch_be32(mut f, at.to_u64() + 8, 0xFFFFFFFF)
+    f
+}
+
+fn utf16_bytes(units: [u32], little: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if little { out.push(0xFFu8); out.push(0xFEu8) } else { out.push(0xFEu8); out.push(0xFFu8) }
+    for u in units {
+        if little {
+            out.push((u & 255).to_u8())
+            out.push(((u >> 8) & 255).to_u8())
+        } else {
+            out.push(((u >> 8) & 255).to_u8())
+            out.push((u & 255).to_u8())
+        }
+    }
+    out
+}
+
+fn utf32le_bytes(units: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = [0xFFu8, 0xFE, 0, 0]
+    for u in units {
+        out.push((u & 255).to_u8())
+        out.push(((u >> 8) & 255).to_u8())
+        out.push(((u >> 16) & 255).to_u8())
+        out.push(((u >> 24) & 255).to_u8())
+    }
+    out
+}
+
+/// A doc stream header: page size, title, creator, image count.
+fn doc_head(mut buf: std.bytes.Bytes, title: [u8], creator: [u8], n_images: u32) {
+    push_u32_le(mut buf, 59528)
+    push_u32_le(mut buf, 84189)
+    push_u32_le(mut buf, title.len().to_u32())
+    for b in title { buf.push_byte(b) }
+    push_u32_le(mut buf, creator.len().to_u32())
+    for b in creator { buf.push_byte(b) }
+    push_u32_le(mut buf, n_images)
+}
+
+test "columns that need nothing get nothing, and the rest split the page" {
+    assert fit_columns([0, 10000], 800) == [0, 800]
+    assert fit_columns([0, 0, 10000], 800) == [0, 0, 800]
+    assert fit_columns([0, 0], 800) == [0, 0]
+    assert fit_columns([], 800) == []
+    assert fit_columns([100, 300], 800) == [200, 600]
+}
+
+test "logo fitting never divides by a zero side" {
+    assert fit_logo(0, 0) == (0, 0)
+    assert fit_logo(0, 100) == (0, 100)
+    assert fit_logo(0, 10000) == (1, 175)
+    assert fit_logo(10000, 0) == (583, 1)
+    assert fit_logo(1, 20000) == (1, 175)
+}
+
+test "a truncated or invalid UTF-8 character reads as the replacement character" {
+    let i = 0u64
+    assert next_char([0xE6u8, 0xBC], mut i) == 0xFFFD
+    assert i == 2
+    let j = 0u64
+    assert next_char([0xE6u8, 0x61], mut j) == 0xFFFD
+    assert j == 2
+    let k = 0u64
+    assert next_char([0xE6u8, 0x61, 0x62], mut k) == 0xFFFD
+    assert k == 1
+    let m = 0u64
+    assert next_char(std.bytes.of_str("Ñ漢"), mut m) == 0xD1
+    assert m == 2
+    assert next_char(std.bytes.of_str("Ñ漢"), mut m) == 0x6F22
+    assert m == 5
+}
+
+test "delimiter sniffing sees past quoted line breaks and escaped quotes" {
+    assert sniff_delimiter(std.bytes.of_str("\"a\nb\";c\n1;2")) == ';'
+    assert sniff_delimiter(std.bytes.of_str("\"a\"\";b\",c\n1;2")) == ','
+    assert sniff_delimiter(std.bytes.of_str("a,b\tc")) == ','
+    assert sniff_delimiter(std.bytes.of_str("onlyonecell")) == ','
+    assert sniff_delimiter(std.bytes.of_str("   \na;b")) == ';'
+}
+
+test "a row with too many fields is a CSV error at its line" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("a\n")
+    for _ in 0u64..66000u64 { data.push_str(if data.len() == 2 { "1" } else { ",1" }) }
+    data.push_byte(10u8)
+    let at = try { read_csv(data.view_of())?; 0u64 } catch { csv.Error.TooManyFields { line, .. } => line, csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } => 9999u64 }
+    assert at == 2
+}
+
+test "a field past the size limit is a CSV error at its line" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("a\n\"")
+    for _ in 0u64..17 { data.push_str("xxxxxxxxxx") }
+    for _ in 0u64..1700000 { data.push_str("xxxxxxxxxx") }
+    data.push_str("\"\n")
+    let at = try { read_csv(data.view_of())?; 0u64 } catch { csv.Error.FieldTooLarge { line, .. } => line, csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.TooManyFields { .. } => 9999u64 }
+    assert at == 2
+}
+
+test "bare quotes stay text, in single-threaded and parallel reads alike" {
+    let t = read_csv(std.bytes.of_str("a,b\n1\"x,2\n\"x\"y,3\n"))?
+    assert t.rows() == 2
+    assert t.row(0).printed(0).bytes == [49u8, 34, 120]
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("a,b\r\n\"x\r\ny\",2\r\n1\"x,3\r\n\r\n4,5\r\n")
+        let a = read_csv(text.view_of())?
+        let b = read_parts(text.view_of(), 2)?
+        assert a.rows() == b.rows()
+        assert same_cells(a, a.header(), b, b.header())
+        for r in 0u64..a.rows() { assert same_cells(a, a.row(r), b, b.row(r)) }
+        assert a.columns == b.columns
+    }
+}
+
+test "carriage-return-only files and quoted CRLF cells keep their lines" {
+    let cr = read_csv(std.bytes.of_str("a,b\r1,2\r3,4\r"))?
+    assert cr.rows() == 2
+    let t = read_csv(std.bytes.of_str("a\n\"x\r\ny\"\n"))?
+    let l = plan(t, Options {})?
+    assert placed(t, l, 0, 0)? == ["x", "y"]
+}
+
+test "control characters drop without counting as lost" {
+    let t = read_csv([97u8, 10, 49, 0, 2, 44, 127, 50, 10])?
+    assert t.rows() == 1
+    assert t.row(0).printed(0).bytes == [49u8]
+    assert t.row(0).printed(1).bytes == [50u8]
+    assert lost_characters(t, "") == 0
+}
+
+test "a file cut mid-character falls back to Windows bytes" {
+    let t = read_csv([97u8, 10, 0xE6, 0xBC])?
+    assert t.rows() == 1
+    assert t.row(0).printed(0).bytes == [0xE6u8, 0xBC]
+    assert lost_characters(t, "") == 0
+}
+
+test "combining marks and non-Latin digits are lost characters" {
+    let t = read_csv(std.bytes.of_str("e\u{301}\n\u{661}\u{662}\n"))?
+    assert lost_characters(t, "") == 3
+    assert t.header().printed(0).bytes == [101u8, 63]
+}
+
+test "a unicode minus and thin spaces still count as figures" {
+    assert Name.of("\u{2212}5").printed().is_figure()
+    assert sign_color(Name.of("\u{2212}5").printed()) == .Some(RED)
+    assert Name.of("1\u{2009}234").printed().is_figure()
+    assert Name.of("1\u{a0}234").printed().is_figure()
+}
+
+test "duplicate and empty header names resolve to the first match" {
+    let t = read_csv(std.bytes.of_str("a,,a\n1,2,3\n"))?
+    assert find_column(t, "a")? == 0
+    assert find_column(t, "")? == 1
+    let l = plan(t, Options { signed: [""], badges: [Badges { column: "a" }] })?
+    assert l.pages.len() == 1
+}
+
+test "a row wider than the header still renders" {
+    let t = read_csv(std.bytes.of_str("a,b\n1,2,3,4,5\n"))?
+    assert page_count(t, Options {})? == 1
+    let empty = read_csv(std.bytes.of_str(",\n,\n"))?
+    assert page_count(empty, Options {})? == 1
+}
+
+test "a long title is capped at five printed lines" {
+    let t = read_csv(std.bytes.of_str("a\n1\n"))?
+    let title = std.bytes.Bytes.new()
+    for _ in 0u64..400u64 { title.push_str("word ") }
+    let ts = std.text.from_utf8_slice(title.view_of())?
+    let l = plan(t, Options { title: ts })?
+    assert l.title_lines.len() == 5
+    let two = plan(t, Options { title: "one\ntwo" })?
+    assert two.title_lines.len() == 2
+}
+
+test "a badge look wins over a signed look on the same column" {
+    let t = read_csv(std.bytes.of_str("s\nActive\n"))?
+    let looks = looks(t, Options { signed: ["s"], badges: [Badges { column: "s" }] })?
+    assert looks[0] is .Badge { .. }
+}
+
+test "more badge values than colors caps the palette and greys the rest" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("s\n")
+    for i in 0u64..200u64 {
+        data.push_str("v")
+        data.push_u64(i)
+        data.push_byte(10u8)
+    }
+    let t = read_csv(data.view_of())?
+    let opts = Options { badges: [Badges { column: "s", colors: [("absent", RED)] }] }
+    let l = plan(t, opts)?
+    if l.looks[0] is .Badge { complete, .. } {
+        assert !complete
+    } else {
+        assert false
+    }
+    let b199 = l.badge(t, 0, t.row(199).cell(0))
+    assert b199 is .Some(_)
+    if b199 is .Some(b) { assert b.0 == GRAY }
+    let pdf_page = page_count(t, opts)?
+    assert pdf_page >= 1
+}
+
+test "color names ignore case and readable always terminates dark enough" {
+    assert Color.parse("RED") == .Some(RED)
+    assert Color.parse("Navy") == .Some(NAVY)
+    assert Color.parse("GrAy") == .Some(GRAY)
+    assert Color.parse("#FFF") == .Some(WHITE)
+    assert Color.parse("") == .None
+    assert Color.parse("#") == .None
+    assert Color.parse("##fff") == .None
+    assert Color.parse("#1234567") == .None
+    assert WHITE.readable().luma() <= 106
+    assert Color { r: 255u8, g: 255u8, b: 0u8 }.readable().luma() <= 106
+    assert Color { r: 0u8, g: 0u8, b: 0u8 }.readable() == Color { r: 0u8, g: 0u8, b: 0u8 }
+}
+
+test "every truncation of a font file parses or refuses without trapping" {
+    let f = make_font(true, 1024)
+    for n in 0u64..f.len() + 1 {
+        let parsed = Font.parse(f.view_of()[0..n])
+        if n == f.len() { assert parsed is .Some(_) }
+    }
+    assert Font.parse([]) is .None
+    assert Font.parse([0u8, 0, 0, 0]) is .None
+}
+
+test "a composite glyph pointing past the font subsets as .notdef" {
+    let bad = font_bad_composite()
+    let .Some(f) = Font.parse(bad.view_of()) else { assert false; return }
+    let sub = f.subset([5])
+    let .Some(sf) = Font.parse(sub.bytes.view_of()) else { assert false; return }
+    assert sf.num_glyphs >= 1
+}
+
+test "a loca entry past the font file subsets without trapping" {
+    let bad = font_bad_loca()
+    let .Some(f) = Font.parse(bad.view_of()) else { assert false; return }
+    let sub = f.subset([2])
+    let .Some(_sf) = Font.parse(sub.bytes.view_of()) else { assert false; return }
+}
+
+test "a format 12 glyph id past u32 range reads as no glyph" {
+    let bad = font12_gid_overflow()
+    let .Some(f) = Font.parse(bad.view_of()) else { assert false; return }
+    assert f.glyph(0x1F601) == 0
+}
+
+test "a format 12 group ending past Unicode reverses without hanging" {
+    let bad = font12_huge_end()
+    let .Some(f) = Font.parse(bad.view_of()) else { assert false; return }
+    let rev = f.reverse_cps()
+    assert rev[4] == 0x6F22
+}
+
+test "a BMP glyph id past u32 range saturates instead of wrapping" {
+    let bad = font12_bmp_overflow()
+    let .Some(f) = Font.parse(bad.view_of()) else { assert false; return }
+    assert f.glyph(66) == 0xFFFFFFFF
+    assert f.glyph(65) == 0xFFFFFFFF
+}
+
+test "a font without a space counts spaces as lost question marks" {
+    let t = read_csv_font(std.bytes.of_str("A B\n1 2\n"), make_font(false, 1024), [])?
+    assert lost_characters(t, "") == 4
+    let p = t.row(0).printed(0)
+    assert p.bytes.len() == 6 && p.bytes[3] == 1u8
+}
+
+test "a bad bold font or an empty font is BadFont" {
+    let bad_bold = try { read_csv_font(std.bytes.of_str("a\n1\n"), make_font(false, 1024), [1u8, 2, 3])?; false } catch { Error.BadFont => true, csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => false, Error.NoColumn { .. } | Error.BadLogo | Error.TooManyColumns => false }
+    assert bad_bold
+    let empty = try { read_csv_font(std.bytes.of_str("a\n1\n"), [], [])?; false } catch { Error.BadFont => true, csv.Error.UnclosedQuote { .. } | csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => false, Error.NoColumn { .. } | Error.BadLogo | Error.TooManyColumns => false }
+    assert empty
+}
+
+test "render_doc survives an empty stream" {
+    let pdf = render_doc([])
+    assert pdf[0] == '%'
+}
+
+test "render_doc survives absurd image and page counts" {
+    let buf = std.bytes.Bytes.new()
+    doc_head(mut buf, [], [], 0xFFFFFFFF)
+    let pdf = render_doc(buf.view_of())
+    assert pdf[0] == '%'
+    let buf2 = std.bytes.Bytes.new()
+    doc_head(mut buf2, [], [], 0)
+    push_u32_le(mut buf2, 0xFFFFFFFF)
+    let pdf2 = render_doc(buf2.view_of())
+    assert pdf2[0] == '%'
+}
+
+test "render_doc survives an absurd operation count at end of stream" {
+    let buf = std.bytes.Bytes.new()
+    doc_head(mut buf, [], [], 0)
+    push_u32_le(mut buf, 1)
+    push_u32_le(mut buf, 0xFFFFFFFF)
+    let pdf = render_doc(buf.view_of())
+    assert pdf[0] == '%'
+}
+
+test "render_doc replaces truncated UTF-8 in title and text" {
+    let buf = std.bytes.Bytes.new()
+    doc_head(mut buf, [0xE6u8, 0xBC], [], 0)
+    push_u32_le(mut buf, 0)
+    let pdf = render_doc(buf.view_of())
+    assert pdf[0] == '%'
+    assert contains_bytes(pdf.view_of(), "FFFD")
+    let buf2 = std.bytes.Bytes.new()
+    doc_head(mut buf2, [], [], 0)
+    push_u32_le(mut buf2, 1)
+    push_u32_le(mut buf2, 1)
+    buf2.push_byte(8u8)
+    buf2.push_byte(0u8)
+    push_u32_le(mut buf2, 1600)
+    push_u32_le(mut buf2, 3200)
+    push_u32_le(mut buf2, 5000)
+    push_u32_le(mut buf2, 2)
+    buf2.push_byte(0xE6u8)
+    buf2.push_byte(0xBCu8)
+    let pdf2 = render_doc(buf2.view_of())
+    assert pdf2[0] == '%'
+    assert contains_bytes(pdf2.view_of(), "(?)Tj")
+}
+
+test "render_doc survives every truncation of a multibyte stream" {
+    let buf = std.bytes.Bytes.new()
+    let title = std.bytes.of_str("Ñ漢")
+    doc_head(mut buf, title, [], 0)
+    push_u32_le(mut buf, 1)
+    push_u32_le(mut buf, 1)
+    buf.push_byte(8u8)
+    buf.push_byte(0u8)
+    push_u32_le(mut buf, 1600)
+    push_u32_le(mut buf, 3200)
+    push_u32_le(mut buf, 5000)
+    let text = std.bytes.of_str("Ñ漢x")
+    push_u32_le(mut buf, text.len().to_u32())
+    for b in text { buf.push_byte(b) }
+    for n in 0u64..buf.len() + 1 {
+        let pdf = render_doc(buf.view_of()[0..n])
+        assert pdf[0] == '%'
+    }
+}
+
+test "render_doc skips an image operation that names no image" {
+    let buf = std.bytes.Bytes.new()
+    doc_head(mut buf, [], [], 0)
+    push_u32_le(mut buf, 1)
+    push_u32_le(mut buf, 1)
+    buf.push_byte(9u8)
+    push_u32_le(mut buf, 98)
+    push_u32_le(mut buf, 0)
+    push_u32_le(mut buf, 0)
+    push_u32_le(mut buf, 1000)
+    push_u32_le(mut buf, 1000)
+    let pdf = render_doc(buf.view_of())
+    assert pdf[0] == '%'
+    assert !contains_bytes(pdf.view_of(), "/I99")
+}
+
+test "UTF-16 files with a byte order mark read like UTF-8" {
+    let units: [u32] = [97, 44, 98, 10, 0xD1, 44, 0x6F22, 10]
+    for little in [true, false] {
+        let t = read_csv(utf16_bytes(units, little).view_of())?
+        assert t.rows() == 1
+        assert t.header().len() == 2
+        assert find_column(t, "a")? == 0
+        assert lost_characters(t, "") == 1
+    }
+    let tabbed = utf16_bytes([97, 9, 98, 10, 49, 9, 50, 10], true)
+    let t = read_csv(tabbed.view_of())?
+    assert t.header().len() == 2
+    assert t.row(0).len() == 2
+    let emoji = utf16_bytes([97, 10, 0xD83D, 0xDE00, 10], true)
+    let e = read_csv(emoji.view_of())?
+    assert lost_characters(e, "") == 1
+    let lone = utf16_bytes([97, 10, 0xD83D, 98, 10], true)
+    let l = read_csv(lone.view_of())?
+    assert lost_characters(l, "") == 1
+    assert l.row(0).printed(0).bytes == [63u8, 98]
+    let odd: Vec<u8> = [0xFFu8, 0xFE, 97, 0, 10]
+    let o = read_csv(odd.view_of())?
+    assert o.rows() == 0
+    assert o.header().len() == 1
+}
+
+test "UTF-32 LE files with a byte order mark read like UTF-8" {
+    let t = read_csv(utf32le_bytes([97, 44, 98, 10, 49, 44, 50, 10]).view_of())?
+    assert t.rows() == 1
+    assert t.header().len() == 2
+    let wide = utf32le_bytes([97, 10, 0x1F600, 10])
+    let e = read_csv(wide.view_of())?
+    assert lost_characters(e, "") == 1
+}
+
+test "UTF-16 reads the same on every thread" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let units: Vec<u32> = []
+        for u in [110u32, 44, 118, 10] { units.push(u) }
+        for _ in 0u64..5000u64 {
+            for u in [0xD1u32, 44, 0x6F22, 10] { units.push(u) }
+        }
+        let data = utf16_bytes(units.view_of(), true)
+        let a = read_csv(data.view_of())?
+        let b = read_parts(data.view_of(), 64)?
+        assert a.rows() == 5000
+        assert a.rows() == b.rows()
+        assert lost_characters(a, "") == lost_characters(b, "")
+        assert same_cells(a, a.header(), b, b.header())
+        assert a.columns == b.columns
+    }
+}
+
+test "a mistake late in a big parallel file keeps its line number" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = std.bytes.Bytes.new()
+        text.push_str("id,note\n")
+        for _ in 0u64..600u64 { text.push_str("12345678,abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd\n") }
+        text.push_str("\"never closed\n")
+        let at = try { read_parts(text.view_of(), 512)?; 0u64 } catch { csv.Error.UnclosedQuote { line, .. } => line, csv.Error.BareQuote { .. } | csv.Error.TrailingAfterQuote { .. } | csv.Error.FieldTooLarge { .. } | csv.Error.TooManyFields { .. } => 9999u64 }
+        assert at == 602
+        let ok = read_parts(text.view_of()[0..text.len() - 14], 512)?
+        assert ok.rows() == 600
+    }
+}
+
+test "a cell with thousands of words keeps every line across pages" {
+    let cell = std.bytes.Bytes.new()
+    for _ in 0u64..30000u64 { cell.push_str("aa ") }
+    let data = std.bytes.Bytes.new()
+    data.push_str("note\n\"")
+    data.push_bytes(cell.view_of())
+    data.push_str("\"\n")
+    let cell_text = std.text.from_utf8_slice(cell.view_of())?
+    let t = read_csv(data.view_of())?
+    let l = plan(t, Options {})?
+    assert l.pages.len() > 2
+    let want = lines(cell_text, l.rooms[0])?.len()
+    let got = 0u64
+    for k in 0u64..l.pages.len() { got = got + placed(t, l, k, 0)?.len() }
+    assert got == want
+}
+
+test "a zero-size logo header is a bad logo, not a crash" {
+    let png: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 0, 0, 0, 0, 0, 8, 2, 0, 0, 0]
+    let t = read_csv(std.bytes.of_str("a\n1\n"))?
+    let got = try { page_count(t, Options { logo: png })?; "none" } catch { Error.BadLogo => "logo", Error.NoColumn { .. } | Error.BadFont | Error.TooManyColumns => "other" }
+    assert got == "logo"
+}
+
+
+

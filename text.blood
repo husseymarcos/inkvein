@@ -222,12 +222,27 @@ fn Printed.sign_face(t: Printed, v: FontView) -> i64 {
     if zero { 0 } else if below { -1 } else { 1 }
 }
 
-/// The code point at byte `i` of valid UTF-8. Moves `i` past it.
+/// The code point at byte `i` of valid UTF-8. Moves `i` past it. Truncated
+/// or invalid sequences — only reachable with bytes that never passed
+/// validation, such as a doc stream — read as U+FFFD: a sequence cut short
+/// by the end is one replacement, a bad continuation byte resyncs after
+/// the lead byte.
 fn next_char(src: [u8], mut i: u64) -> u32 {
     let b = src[i].to_u32()
     let n = if b >= 240 { 4u64 } else if b >= 224 { 3u64 } else if b >= 192 { 2u64 } else { 1u64 }
+    if i + n > src.len() {
+        i = src.len()
+        return 0xFFFD
+    }
     let cp = if n == 4 { b & 7 } else if n == 3 { b & 15 } else if n == 2 { b & 31 } else { b }
-    for k in 1u64..n { cp = (cp << 6) | (src[i + k].to_u32() & 63) }
+    for k in 1u64..n {
+        let c = src[i + k]
+        if c & 0xC0 != 0x80 {
+            i = i + 1
+            return 0xFFFD
+        }
+        cp = (cp << 6) | (c.to_u32() & 63)
+    }
     i = i + n
     cp
 }

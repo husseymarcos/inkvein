@@ -55,9 +55,14 @@ pub fn render_doc(input: [u8]) -> Vec<u8> {
     let creator_b = least(input.len(), pos + creator_len)
     pos = creator_b
 
-    let n_images = read_u32_le(input, mut pos).to_u64()
+    // Counts come from the stream: bound them by the bytes left, and stop
+    // at the end, so a truncated stream ends the loops instead of filling
+    // them with empty records.
+    let n_images = least(read_u32_le(input, mut pos).to_u64(), input.len() / 13 + 1)
     let images: Vec<DocImage> = Vec.with_capacity(n_images)
-    for _ in 0u64..n_images {
+    let image_i = 0u64
+    while image_i < n_images && pos < input.len() {
+        image_i = image_i + 1
         let kind = read_u8(input, mut pos)
         let iw = read_u32_le(input, mut pos)
         let ih = read_u32_le(input, mut pos)
@@ -68,13 +73,17 @@ pub fn render_doc(input: [u8]) -> Vec<u8> {
         images.push(DocImage { kind: kind, w: iw, h: ih, data_a: da, data_b: db })
     }
 
-    let n_pages = read_u32_le(input, mut pos).to_u64()
+    let n_pages = least(read_u32_le(input, mut pos).to_u64(), input.len() / 4 + 1)
     let pages: Vec<std.bytes.Bytes> = Vec.with_capacity(n_pages)
     let printed = std.bytes.Bytes.with_capacity(256)
-    for _ in 0u64..n_pages {
+    let page_i = 0u64
+    while page_i < n_pages && pos < input.len() {
+        page_i = page_i + 1
         let n_ops = read_u32_le(input, mut pos).to_u64()
         let s = std.bytes.Bytes.with_capacity(8192)
-        for _ in 0u64..n_ops {
+        let op_i = 0u64
+        while op_i < n_ops && pos < input.len() {
+            op_i = op_i + 1
             let op = read_u8(input, mut pos)
             if op == 1u8 {
                 let r = read_u8(input, mut pos)
@@ -217,6 +226,7 @@ pub fn render_doc(input: [u8]) -> Vec<u8> {
                 let y = read_i32_le(input, mut pos)
                 let w = read_i32_le(input, mut pos)
                 let h = read_i32_le(input, mut pos)
+                if idx.to_u64() >= images.len() { continue }
                 s.push_str("q ")
                 doc_num_scaled(mut s, w)
                 s.push_str("0 0 ")

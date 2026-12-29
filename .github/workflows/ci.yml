@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  check-test:
+    name: Check, test and CLI stress
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -o pipefail
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
+            https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh \
+            | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch, check and test
+        run: |
+          blood -V
+          blood pkg fetch
+          blood check
+          blood test
+
+      - name: CLI stress tests
+        run: |
+          blood build --release -o /tmp/inkvein
+          scripts/cli-stress.sh --binary /tmp/inkvein

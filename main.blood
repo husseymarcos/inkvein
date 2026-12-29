@@ -12,18 +12,21 @@ const USAGE: str = "usage: inkvein FILE.csv [options]     (FILE may be - to read
   --font FONT       TrueType font to embed; its characters print as-is
   --font-bold FONT  bold face of the font (default: --font)
   --landscape       turn the page sideways
+  --                  next argument is the input, even if it starts with -
+  -h, --help          show this usage
 
   color names: red green blue amber purple teal pink gray navy"
 
 /// `Status` or `Status:Active=green,Lost=red`.
 fn parse_badge(spec: str) -> Option<Badges> {
     let column = spec.split(":")[0].clone()
+    if column.is_empty() { return .None }
     let colors: Vec<(str, Color)> = []
     if column.len() < spec.len() {
         let rest: str = spec[column.len() + 1..spec.len()].clone()
         for pair in rest.split(",") {
             let parts = pair.split("=")
-            if parts.len() != 2 { return .None }
+            if parts.len() != 2 || parts[0].is_empty() { return .None }
             let .Some(color) = Color.parse(parts[1]) else { return .None }
             colors.push((parts[0].clone(), color))
         }
@@ -61,12 +64,18 @@ pub fn main() -> u8 {
         let font_path = ""
         let font_bold_path = ""
         let opts = Options {}
+        let positional_only = false
         let i = 0u64
         while i < args.len() {
             let a = args[i].clone()
-            if a == "--landscape" {
+            if !positional_only && (a == "-h" || a == "--help") {
+                try { std.sys.Stdio.write_out(std.bytes.of_str("$USAGE\n"))? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("inkvein: could not write the usage text"); return 1u8 } }
+                return 0u8
+            } else if !positional_only && a == "--" {
+                positional_only = true
+            } else if !positional_only && a == "--landscape" {
                 opts.landscape = true
-            } else if (a == "-o" || a == "--title" || a == "--logo" || a == "--color" || a == "--badge" || a == "--signed" || a == "--font" || a == "--font-bold") && i + 1 < args.len() {
+            } else if !positional_only && (a == "-o" || a == "--title" || a == "--logo" || a == "--color" || a == "--badge" || a == "--signed" || a == "--font" || a == "--font-bold") && i + 1 < args.len() {
                 i = i + 1
                 let v = args[i].clone()
                 if a == "-o" {
@@ -80,6 +89,10 @@ pub fn main() -> u8 {
                 } else if a == "--font-bold" {
                     font_bold_path = move v
                 } else if a == "--signed" {
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("inkvein: --signed needs a column name; try --signed Change")
+                        return 2u8
+                    }
                     opts.signed.push(move v)
                 } else if a == "--color" {
                     let .Some(color) = Color.parse(v) else {
@@ -94,7 +107,10 @@ pub fn main() -> u8 {
                     }
                     opts.badges.push(move badge)
                 }
-            } else if input.is_empty() && (a == "-" || !a.starts_with("-")) {
+            } else if input.is_empty() && (positional_only || a == "-" || !a.starts_with("-")) {
+                // `--` forces only the next argument to be the input;
+                // options after it work again.
+                positional_only = false
                 input = move a
             } else {
                 std.sys.Stdio.eprintln(USAGE)
@@ -107,6 +123,7 @@ pub fn main() -> u8 {
             return 2u8
         }
         if output.is_empty() { output = if input == "-" { "out.pdf" } else { "$input.pdf" } }
+        let label = if input == "-" { "standard input" } else { input.clone() }
         if font_path.is_empty() { font_path = font_bold_path.clone() }
         if font_bold_path.is_empty() { font_bold_path = font_path.clone() }
         let has_font = !font_path.is_empty()
@@ -156,11 +173,11 @@ pub fn main() -> u8 {
         } catch {
             std.sys.IoError { .. } => {
                 let also = if logo.is_empty() { "" } else { " or $logo" }
-                std.sys.Stdio.eprintln("inkvein: could not read $input$also or write $output")
+                std.sys.Stdio.eprintln("inkvein: could not read $label$also or write $output")
                 1u8
             }
             Error.NoColumn { name } => {
-                std.sys.Stdio.eprintln("inkvein: $input has no column named $name")
+                std.sys.Stdio.eprintln("inkvein: $label has no column named $name")
                 1u8
             }
             Error.BadLogo => {
@@ -173,11 +190,27 @@ pub fn main() -> u8 {
             }
             Error.TooManyColumns => {
                 let hint = if opts.landscape { "; try fewer columns" } else { "; try --landscape or fewer columns" }
-                std.sys.Stdio.eprintln("inkvein: $input has too many columns to fit on a page$hint")
+                std.sys.Stdio.eprintln("inkvein: $label has too many columns to fit on a page$hint")
                 1u8
             }
-            csv.Error.UnclosedQuote { line, .. } | csv.Error.BareQuote { line, .. } | csv.Error.TrailingAfterQuote { line, .. } | csv.Error.FieldTooLarge { line, .. } | csv.Error.TooManyFields { line, .. } => {
-                std.sys.Stdio.eprintln("inkvein: $input has a mistake on line $line, such as a quote that is never closed")
+            csv.Error.UnclosedQuote { line, .. } => {
+                std.sys.Stdio.eprintln("inkvein: $label has a quote that is never closed, on line $line")
+                1u8
+            }
+            csv.Error.BareQuote { line, .. } => {
+                std.sys.Stdio.eprintln("inkvein: $label has a stray quote on line $line")
+                1u8
+            }
+            csv.Error.TrailingAfterQuote { line, .. } => {
+                std.sys.Stdio.eprintln("inkvein: $label has text after a closing quote on line $line")
+                1u8
+            }
+            csv.Error.FieldTooLarge { line, .. } => {
+                std.sys.Stdio.eprintln("inkvein: $label has a field that is too large, on line $line")
+                1u8
+            }
+            csv.Error.TooManyFields { line, .. } => {
+                std.sys.Stdio.eprintln("inkvein: $label has a row with too many fields, on line $line")
                 1u8
             }
         }
